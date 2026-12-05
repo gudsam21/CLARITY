@@ -7,6 +7,20 @@ import { evaluateUnlockedBadges } from '../utils/progression';
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const DB_FILE = path.join(DATA_DIR, 'clarity-db.json');
 
+let stateLockQueue: Promise<void> = Promise.resolve();
+
+/**
+ * Serializes async read-modify-write operations so concurrent requests cannot clobber clarity-db.json.
+ */
+export function withStateLock<T>(operation: () => Promise<T>): Promise<T> {
+  const next = stateLockQueue.then(operation, operation);
+  stateLockQueue = next.then(
+    () => undefined,
+    () => undefined
+  );
+  return next;
+}
+
 function ensureDataDir() {
   if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -22,13 +36,19 @@ export function loadClarityState(): ClarityAppState {
   }
   try {
     const raw = fs.readFileSync(DB_FILE, 'utf-8');
-    const parsed = JSON.parse(raw) as ClarityAppState;
+    const parsed = JSON.parse(raw) as Partial<ClarityAppState>;
+    const fallback = createInitialSeedState();
     if (!parsed || !parsed.profile || !Array.isArray(parsed.tasks)) {
-      const fallback = createInitialSeedState();
       saveClarityState(fallback);
       return fallback;
     }
-    return parsed;
+    return {
+      ...fallback,
+      ...parsed,
+      profile: { ...fallback.profile, ...parsed.profile },
+      settings: { ...fallback.settings, ...(parsed.settings ?? {}) },
+      gamification: { ...fallback.gamification, ...(parsed.gamification ?? {}) },
+    };
   } catch {
     const fallback = createInitialSeedState();
     saveClarityState(fallback);
@@ -45,7 +65,9 @@ export function saveClarityState(state: ClarityAppState): ClarityAppState {
       unlockedBadgeIds: evaluateUnlockedBadges(state),
     },
   };
-  fs.writeFileSync(DB_FILE, JSON.stringify(next, null, 2), 'utf-8');
+  const tempFile = `${DB_FILE}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tempFile, JSON.stringify(next, null, 2), 'utf-8');
+  fs.renameSync(tempFile, DB_FILE);
   return next;
 }
 

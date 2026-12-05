@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useCallback, useRef } from 'react';
 import {
   Activity,
   Bell,
@@ -62,14 +62,24 @@ export default function App() {
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
   const [toastMessage, setToastMessage] = useState('');
+  const stateRef = useRef<ClarityAppState>(state);
+  const persistQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    stateRef.current = state;
+  }, [state]);
 
   const autostart =
     typeof window !== 'undefined' &&
     new URLSearchParams(window.location.search).get('autostart') === '1';
 
   const notifyToast = useCallback((msg: string) => {
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+    }
     setToastMessage(msg);
-    setTimeout(() => setToastMessage(''), 3200);
+    toastTimerRef.current = setTimeout(() => setToastMessage(''), 3200);
   }, []);
 
   // Load initial persisted state from Express backend
@@ -111,17 +121,30 @@ export default function App() {
     root.lang = state.settings.language;
   }, [state.settings.theme, state.settings.textSize, state.settings.language]);
 
-  const persistState = useCallback((updater: (prev: ClarityAppState) => ClarityAppState) => {
-    setState((prev) => {
-      const next = updater(prev);
-      fetch('/api/state', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(next),
-      }).catch(() => {});
-      return next;
-    });
-  }, []);
+  const persistState = useCallback(
+    (updater: (prev: ClarityAppState) => ClarityAppState) => {
+      const next = updater(stateRef.current);
+      stateRef.current = next;
+      setState(next);
+
+      persistQueueRef.current = persistQueueRef.current
+        .then(async () => {
+          const res = await fetch('/api/state', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(next),
+          });
+          if (!res.ok) {
+            const payload = await res.json().catch(() => ({}));
+            throw new Error((payload as { error?: string }).error || 'Failed to save changes.');
+          }
+        })
+        .catch((err) => {
+          notifyToast(err instanceof Error ? err.message : 'Unable to save changes to server.');
+        });
+    },
+    [notifyToast]
+  );
 
   const handleOnboardingComplete = (config: {
     name: string;
@@ -188,18 +211,8 @@ export default function App() {
       throw new Error(data.conflicts?.join(' ') || data.error || 'Unable to save schedule.');
     }
     if (data.state) {
-      const updatedChat = (data.state as ClarityAppState).chatHistory.map((m) =>
-        m.proposedSchedule?.id === proposal.id
-          ? { ...m, proposedSchedule: { ...m.proposedSchedule, status: 'approved' as const } }
-          : m
-      );
-      const synced = { ...(data.state as ClarityAppState), chatHistory: updatedChat };
-      setState(synced);
-      fetch('/api/state', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(synced),
-      }).catch(() => {});
+      stateRef.current = data.state;
+      setState(data.state);
     }
     notifyToast(`Added ${data.addedCount} scheduled session(s) to Calendar.`);
   };
@@ -442,8 +455,13 @@ export default function App() {
 
   const handleRefreshBriefing = async () => {
     const res = await fetch('/api/briefing/refresh', { method: 'POST' });
-    const data = await res.json();
-    if (res.ok && data.state) {
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      notifyToast((data as { error?: string }).error || 'Could not refresh daily briefing.');
+      return;
+    }
+    if (data.state) {
+      stateRef.current = data.state;
       setState(data.state);
       notifyToast('Daily briefing refreshed.');
     }
@@ -474,9 +492,15 @@ export default function App() {
 
   const handleResetDemo = async () => {
     const res = await fetch('/api/state/reset', { method: 'POST' });
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      notifyToast((data as { error?: string }).error || 'Unable to reset workspace.');
+      return;
+    }
     if (data.state) {
-      setState({ ...data.state, profile: { ...data.state.profile, onboarded: true } });
+      const next = { ...data.state, profile: { ...data.state.profile, onboarded: true } };
+      stateRef.current = next;
+      setState(next);
       notifyToast('Workspace reset to default demo state.');
     }
   };

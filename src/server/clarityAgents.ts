@@ -14,7 +14,36 @@ import { buildProposedSchedule, resolveTargetDate } from '../utils/scheduling';
 import { analyzeWorkloadAndEnergy } from '../utils/intelligence';
 import { appendAudit } from './clarityStore';
 
-const MODEL_NAME = 'gemini-4-hydrogen';
+const MODEL_NAME = process.env.GEMINI_MODEL?.trim() || 'gemini-4-hydrogen';
+
+export class GeminiOutputParseError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'GeminiOutputParseError';
+  }
+}
+
+/**
+ * Strips optional markdown code fences and parses structured JSON from Gemini without crashing on malformed text.
+ */
+function parseStructuredJson<T>(rawText: string | undefined, contextLabel: string): T {
+  const trimmed = (rawText ?? '').trim();
+  if (!trimmed) {
+    throw new GeminiOutputParseError(`Gemini returned an empty response for ${contextLabel}.`);
+  }
+  const unfenced = trimmed
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  try {
+    return JSON.parse(unfenced) as T;
+  } catch {
+    throw new GeminiOutputParseError(`Gemini returned malformed JSON for ${contextLabel}. Please retry.`);
+  }
+}
+
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 function getGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
@@ -236,13 +265,18 @@ export async function runClarityCoreChat(
     const args = (call.args ?? {}) as Record<string, unknown>;
     if (call.name === 'propose_schedule') {
       const reqText = String(args.requestText || userMessage);
+      const requestedDate =
+        typeof args.targetDate === 'string' && ISO_DATE_RE.test(args.targetDate.trim())
+          ? args.targetDate.trim()
+          : undefined;
       const startHour = Number(workingState.profile.preferredWorkingHours.start.split(':')[0] || 8);
       const endHour = Number(workingState.profile.preferredWorkingHours.end.split(':')[0] || 20);
       const proposal = buildProposedSchedule(
         reqText,
         today,
         workingState.events,
-        { workStartHour: startHour, workEndHour: Math.max(startHour + 4, endHour) }
+        { workStartHour: startHour, workEndHour: Math.max(startHour + 4, endHour) },
+        requestedDate
       );
       attachedProposal = proposal;
       toolExecutions.push({
@@ -258,10 +292,14 @@ export async function runClarityCoreChat(
         response: { proposal },
       });
     } else if (call.name === 'create_task') {
-      const title = String(args.title || 'New Task').trim();
+      const title = String(args.title || 'New Task').trim() || 'New Task';
       const priority = normalizePriority(args.priority);
-      const dueDate = String(args.dueDate || today);
-      const estimatedMinutes = Number(args.estimatedMinutes || 45);
+      const rawDue = typeof args.dueDate === 'string' ? args.dueDate.trim() : '';
+      const dueDate = ISO_DATE_RE.test(rawDue) ? rawDue : today;
+      const rawMinutes = Number(args.estimatedMinutes);
+      const estimatedMinutes = Number.isFinite(rawMinutes)
+        ? Math.max(10, Math.min(480, Math.round(rawMinutes)))
+        : 45;
       const category = normalizeCategory(args.category);
       const newTask = {
         id: `task_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
@@ -326,10 +364,13 @@ export async function runClarityCoreChat(
         response: { entry, assessment },
       });
     } else if (call.name === 'create_goal_plan') {
-      const title = String(args.title || 'Personal Goal');
+      const title = String(args.title || 'Personal Goal').trim() || 'Personal Goal';
       const domain = normalizeDomain(args.domain);
-      const description = String(args.description || '');
-      const milestoneTitles = Array.isArray(args.milestones) ? args.milestones.map(String) : ['Define initial step'];
+      const description = String(args.description || '').trim();
+      const parsedMilestones = Array.isArray(args.milestones)
+        ? args.milestones.map((m) => String(m).trim()).filter(Boolean)
+        : [];
+      const milestoneTitles = parsedMilestones.length > 0 ? parsedMilestones : ['Define initial step'];
       const newGoal = {
         id: `goal_${Date.now()}`,
         title,
@@ -364,8 +405,16 @@ export async function runClarityCoreChat(
         response: { goal: newGoal },
       });
     } else if (call.name === 'remember_preference') {
-      const key = String(args.key || 'Preference');
-      const value = String(args.value || '');
+      const key = String(args.key || 'Preference').trim() || 'Preference';
+      const value = String(args.value || '').trim();
+      if (!value) {
+        functionResponses.push({
+          id: call.id,
+          name: call.name,
+          response: { skipped: true, reason: 'Preference value was empty.' },
+        });
+        continue;
+      }
       const category = (['Working Hours', 'Goal', 'Routine', 'Preference', 'Project', 'Communication'].includes(
         String(args.category)
       )
@@ -532,24 +581,30 @@ Strictly distinguish between verified facts from the prompt, assumptions made, p
     },
   });
 
-  const raw = JSON.parse((response.text ?? '{}').trim()) as Omit<DecisionAnalysis, 'id' | 'title' | 'createdAt' | 'options'> & {
-    options: Array<Omit<DecisionAnalysis['options'][number], 'id'>>;
-  };
+  const raw = parseStructuredJson<
+    Partial<Omit<DecisionAnalysis, 'id' | 'title' | 'createdAt' | 'options'>> & {
+      options?: Array<Omit<DecisionAnalysis['options'][number], 'id'>>;
+    }
+  >(response.text, 'decision analysis');
 
   return {
     id: `dec_${Date.now()}`,
     title,
     createdAt: new Date().toISOString(),
-    problemDefinition: raw.problemDefinition,
-    facts: raw.facts ?? [],
-    assumptions: raw.assumptions ?? [],
-    predictions: raw.predictions ?? [],
-    recommendations: raw.recommendations ?? [],
-    missingInformation: raw.missingInformation ?? [],
+    problemDefinition: raw.problemDefinition || title,
+    facts: Array.isArray(raw.facts) ? raw.facts : [],
+    assumptions: Array.isArray(raw.assumptions) ? raw.assumptions : [],
+    predictions: Array.isArray(raw.predictions) ? raw.predictions : [],
+    recommendations: Array.isArray(raw.recommendations) ? raw.recommendations : [],
+    missingInformation: Array.isArray(raw.missingInformation) ? raw.missingInformation : [],
     uncertaintyNotes: raw.uncertaintyNotes ?? '',
-    options: (raw.options ?? []).map((opt, idx) => ({
+    options: (Array.isArray(raw.options) ? raw.options : []).map((opt, idx) => ({
       ...opt,
       id: `opt_${Date.now()}_${idx}`,
+      pros: Array.isArray(opt.pros) ? opt.pros : [],
+      cons: Array.isArray(opt.cons) ? opt.cons : [],
+      risks: Array.isArray(opt.risks) ? opt.risks : [],
+      opportunities: Array.isArray(opt.opportunities) ? opt.opportunities : [],
       confidenceScore: Math.max(10, Math.min(99, Math.round(Number(opt.confidenceScore || 70)))),
       estimatedEffort:
         opt.estimatedEffort === 'Low' || opt.estimatedEffort === 'High' ? opt.estimatedEffort : 'Moderate',
@@ -615,18 +670,18 @@ export async function runSpecializedAgent(
     },
   });
 
-  const parsed = JSON.parse((response.text ?? '{}').trim()) as {
-    headline: string;
-    guidance: string[];
-    structuredActions: Array<{ label: string; detail: string }>;
+  const parsed = parseStructuredJson<{
+    headline?: string;
+    guidance?: string[];
+    structuredActions?: Array<{ label: string; detail: string }>;
     cautionNote?: string;
-  };
+  }>(response.text, `${agentId} agent`);
 
   return {
     agentId,
     headline: parsed.headline || 'Analysis complete',
-    guidance: parsed.guidance ?? [],
-    structuredActions: parsed.structuredActions ?? [],
+    guidance: Array.isArray(parsed.guidance) ? parsed.guidance : [],
+    structuredActions: Array.isArray(parsed.structuredActions) ? parsed.structuredActions : [],
     cautionNote: parsed.cautionNote,
   };
 }
@@ -655,17 +710,17 @@ export async function generateLiveDailyBriefing(state: ClarityAppState): Promise
     },
   });
 
-  const parsed = JSON.parse((response.text ?? '{}').trim()) as {
-    headline: string;
-    summary: string;
-    focusRecommendation: string;
-  };
+  const parsed = parseStructuredJson<{
+    headline?: string;
+    summary?: string;
+    focusRecommendation?: string;
+  }>(response.text, 'daily briefing');
 
   return {
     date: today,
-    headline: parsed.headline,
-    summary: parsed.summary,
-    focusRecommendation: parsed.focusRecommendation,
+    headline: parsed.headline || 'Daily intelligence briefing updated.',
+    summary: parsed.summary || 'Review today’s active priorities and protect focus blocks.',
+    focusRecommendation: parsed.focusRecommendation || 'Start with your highest-priority unblocked task.',
     generatedBy: 'gemini',
   };
 }

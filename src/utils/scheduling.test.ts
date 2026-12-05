@@ -73,3 +73,15 @@ test('buildProposedSchedule avoids existing commitments and flags zero overlaps'
   const overlaps = detectConflicts(proposal.proposedEvents, existing);
   assert.equal(overlaps.length, 0);
 });
+
+test('buildProposedSchedule honors explicitTargetDate when provided', () => {
+  const proposal = buildProposedSchedule(
+    'Two hours of studying',
+    '2026-11-16',
+    [],
+    { workStartHour: 8, workEndHour: 20 },
+    '2026-11-20'
+  );
+  assert.equal(proposal.targetDate, '2026-11-20');
+  assert.equal(proposal.proposedEvents[0]?.date, '2026-11-20');
+});

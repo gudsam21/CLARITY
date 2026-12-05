@@ -208,9 +208,13 @@ export function buildProposedSchedule(
   prompt: string,
   todayIso: string,
   existingEvents: CalendarEvent[],
-  preferredHours = { workStartHour: 8, workEndHour: 21 }
+  preferredHours = { workStartHour: 8, workEndHour: 21 },
+  explicitTargetDate?: string
 ): ScheduleProposal {
-  const targetDate = resolveTargetDate(prompt, todayIso);
+  const targetDate =
+    explicitTargetDate && /^\d{4}-\d{2}-\d{2}$/.test(explicitTargetDate)
+      ? explicitTargetDate
+      : resolveTargetDate(prompt, todayIso);
   const intents = parseNaturalLanguageScheduleIntent(prompt);
   const freeSlots = findAvailableSlots(
     targetDate,
