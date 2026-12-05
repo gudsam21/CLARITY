@@ -1,13 +1,21 @@
 import { useState, useRef, useEffect } from 'react';
 import { Mic, MicOff, Volume2, VolumeX, Send, Check, X, Cpu, AlertTriangle } from 'lucide-react';
-import type { ClarityAppState, ScheduleProposal } from '../types/clarity';
+import type { AgentToolExecution, ClarityAppState, ScheduleProposal } from '../types/clarity';
 
 interface AssistantViewProps {
   state: ClarityAppState;
   aiConfigured: boolean;
-  onSendMessage: (message: string) => Promise<void>;
+  onSendMessage: (
+    message: string,
+    streamHandlers?: {
+      onDelta?: (delta: string) => void;
+      onTools?: (executions: AgentToolExecution[]) => void;
+    }
+  ) => Promise<void>;
   onApproveProposal: (proposal: ScheduleProposal) => Promise<void>;
   onDismissProposal: (proposalId: string) => void;
+  onApproveAction: (messageId: string, actionId: string) => Promise<void>;
+  onDismissAction: (messageId: string, actionId: string) => Promise<void>;
 }
 
 const PROMPT_SUGGESTIONS = [
@@ -33,9 +41,13 @@ export function AssistantView({
   onSendMessage,
   onApproveProposal,
   onDismissProposal,
+  onApproveAction,
+  onDismissAction,
 }: AssistantViewProps) {
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
+  const [streamingText, setStreamingText] = useState('');
+  const [streamingTools, setStreamingTools] = useState<AgentToolExecution[]>([]);
   const [errorMsg, setErrorMsg] = useState('');
   const [voiceOutputEnabled, setVoiceOutputEnabled] = useState(false);
   const [listening, setListening] = useState(false);
@@ -45,7 +57,7 @@ export function AssistantView({
 
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' });
-  }, [state.chatHistory.length]);
+  }, [state.chatHistory.length, streamingText]);
 
   const speakText = (text: string) => {
     if (!voiceOutputEnabled || typeof window === 'undefined' || !('speechSynthesis' in window)) return;
@@ -61,13 +73,20 @@ export function AssistantView({
     const text = input.trim();
     setInput('');
     setErrorMsg('');
+    setStreamingText('');
+    setStreamingTools([]);
     setSending(true);
     try {
-      await onSendMessage(text);
+      await onSendMessage(text, {
+        onDelta: (delta) => setStreamingText((prev) => prev + delta),
+        onTools: (executions) => setStreamingTools(executions),
+      });
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to reach CLARITY CORE.');
     } finally {
       setSending(false);
+      setStreamingText('');
+      setStreamingTools([]);
     }
   };
 
@@ -180,12 +199,83 @@ export function AssistantView({
                 {msg.toolExecutions && msg.toolExecutions.length > 0 && (
                   <div className="mt-2.5 space-y-1.5 border-t border-slate-200/80 pt-2.5 dark:border-white/10">
                     {msg.toolExecutions.map((exec, idx) => (
-                      <div key={idx} className="flex items-start gap-2 text-xs text-slate-600 dark:text-slate-300">
-                        <Cpu className="mt-0.5 h-3.5 w-3.5 shrink-0 text-blue-500" aria-hidden="true" />
-                        <span>
-                          <strong className="font-medium text-slate-900 dark:text-white">{exec.agentName}:</strong>{' '}
-                          {exec.summary}
-                        </span>
+                      <div key={idx} className="flex flex-wrap items-start justify-between gap-2 text-xs text-slate-600 dark:text-slate-300">
+                        <div className="flex items-start gap-2 min-w-0">
+                          <Cpu className="mt-0.5 h-3.5 w-3.5 shrink-0 text-blue-500" aria-hidden="true" />
+                          <span>
+                            <strong className="font-medium text-slate-900 dark:text-white">{exec.agentName}</strong>{' '}
+                            <code className="rounded bg-black/5 px-1 py-0.5 font-mono text-[10px] dark:bg-white/10">
+                              {exec.toolName}
+                            </code>
+                            {': '}
+                            {exec.summary}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {exec.status && (
+                            <span
+                              className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                                exec.status === 'executed'
+                                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                  : exec.status === 'awaiting_confirmation'
+                                    ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                                    : 'bg-red-500/15 text-red-700 dark:text-red-300'
+                              }`}
+                            >
+                              {exec.status === 'executed'
+                                ? 'Executed'
+                                : exec.status === 'awaiting_confirmation'
+                                  ? 'Needs Confirmation'
+                                  : 'Blocked'}
+                            </span>
+                          )}
+                          {typeof exec.durationMs === 'number' && (
+                            <span className="font-mono text-[10px] tabular-nums text-slate-400">
+                              {exec.durationMs}ms
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {msg.proposedActions && msg.proposedActions.length > 0 && (
+                  <div className="mt-3 space-y-2">
+                    {msg.proposedActions.map((act) => (
+                      <div
+                        key={act.id}
+                        className="rounded-lg border border-blue-500/30 bg-white p-3.5 dark:bg-[#0B0F18]"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-blue-600 dark:text-blue-400">
+                            {act.kind === 'create_task' ? 'Proposed Task' : 'Proposed Goal Plan'}
+                          </span>
+                          <span className="text-[11px] capitalize text-slate-500 dark:text-slate-400">
+                            {act.status === 'pending' ? 'Confirmation Required' : act.status}
+                          </span>
+                        </div>
+                        <p className="mt-1 text-xs text-slate-700 dark:text-slate-200">{act.summary}</p>
+                        {act.status === 'pending' && (
+                          <div className="mt-2.5 flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => onApproveAction(msg.id, act.id)}
+                              className="inline-flex items-center gap-1 rounded-md bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-500"
+                            >
+                              <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                              Confirm & Save
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onDismissAction(msg.id, act.id)}
+                              className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-white/15 dark:text-slate-300 dark:hover:bg-white/5"
+                            >
+                              <X className="h-3.5 w-3.5" aria-hidden="true" />
+                              Dismiss
+                            </button>
+                          </div>
+                        )}
                       </div>
                     ))}
                   </div>
@@ -232,6 +322,24 @@ export function AssistantView({
               </span>
             </div>
           ))}
+          {sending && (
+            <div className="flex flex-col items-start">
+              <div className="max-w-2xl rounded-xl border border-blue-500/30 bg-slate-50 px-4 py-3 text-sm text-slate-800 dark:bg-white/[0.04] dark:text-slate-100">
+                <div className="whitespace-pre-wrap">
+                  {streamingText || 'CLARITY CORE is reasoning...'}
+                </div>
+                {streamingTools.length > 0 && (
+                  <div className="mt-2 space-y-1 border-t border-slate-200 pt-2 text-xs text-slate-500 dark:border-white/10 dark:text-slate-400">
+                    {streamingTools.map((t, i) => (
+                      <div key={i}>
+                        <strong>{t.agentName}:</strong> {t.summary}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Error / Voice Note */}

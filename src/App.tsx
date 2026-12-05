@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import type {
   AgentId,
+  AgentToolExecution,
   CalendarEvent,
   ClarityAppState,
   GoalItem,
@@ -173,19 +174,117 @@ export default function App() {
     }));
   };
 
-  // Assistant Chat
-  const handleSendAssistantMessage = async (message: string) => {
-    const res = await fetch('/api/assistant/chat', {
+  // Assistant Chat (Streaming SSE + Confirmation Workflows)
+  const handleSendAssistantMessage = async (
+    message: string,
+    streamHandlers?: {
+      onDelta?: (delta: string) => void;
+      onTools?: (executions: AgentToolExecution[]) => void;
+    }
+  ) => {
+    const res = await fetch('/api/assistant/chat/stream', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ message }),
     });
-    const data = await res.json();
-    if (!res.ok) {
-      throw new Error(data.error || 'CLARITY CORE could not complete that request.');
+
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('text/event-stream')) {
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error((data as { error?: string }).error || 'CLARITY CORE could not complete that request.');
+      }
+      if ((data as { state?: ClarityAppState }).state) {
+        stateRef.current = (data as { state: ClarityAppState }).state;
+        setState((data as { state: ClarityAppState }).state);
+      }
+      setAiConfigured(Boolean((data as { aiConfigured?: boolean }).aiConfigured));
+      return;
     }
-    if (data.state) setState(data.state);
-    setAiConfigured(Boolean(data.aiConfigured));
+
+    const reader = res.body?.getReader();
+    if (!reader) throw new Error('Streaming response unavailable.');
+
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let currentEvent = 'message';
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      const blocks = buffer.split('\n\n');
+      buffer = blocks.pop() ?? '';
+
+      for (const block of blocks) {
+        let dataLine = '';
+        for (const line of block.split('\n')) {
+          if (line.startsWith('event:')) {
+            currentEvent = line.slice(6).trim();
+          } else if (line.startsWith('data:')) {
+            dataLine += line.slice(5).trim();
+          }
+        }
+        if (!dataLine) continue;
+        const payload = JSON.parse(dataLine) as {
+          text?: string;
+          executions?: AgentToolExecution[];
+          state?: ClarityAppState;
+          aiConfigured?: boolean;
+          error?: string;
+        };
+
+        if (currentEvent === 'tools' && payload.executions) {
+          streamHandlers?.onTools?.(payload.executions);
+        } else if (currentEvent === 'delta' && payload.text) {
+          streamHandlers?.onDelta?.(payload.text);
+        } else if (currentEvent === 'done') {
+          if (payload.state) {
+            stateRef.current = payload.state;
+            setState(payload.state);
+          }
+          setAiConfigured(Boolean(payload.aiConfigured));
+        } else if (currentEvent === 'error') {
+          throw new Error(payload.error || 'CLARITY CORE streaming error.');
+        }
+      }
+    }
+  };
+
+  const handleApproveProposedAction = async (messageId: string, actionId: string) => {
+    const res = await fetch('/api/assistant/actions/approve', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ messageId, actionId }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      notifyToast((data as { error?: string }).error || 'Unable to confirm action.');
+      return;
+    }
+    if ((data as { state?: ClarityAppState }).state) {
+      stateRef.current = (data as { state: ClarityAppState }).state;
+      setState((data as { state: ClarityAppState }).state);
+    }
+    notifyToast('Confirmed and saved to CLARITY workspace.');
+  };
+
+  const handleDismissProposedAction = async (messageId: string, actionId: string) => {
+    const res = await fetch('/api/assistant/actions/dismiss', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ messageId, actionId }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      notifyToast((data as { error?: string }).error || 'Unable to dismiss action.');
+      return;
+    }
+    if ((data as { state?: ClarityAppState }).state) {
+      stateRef.current = (data as { state: ClarityAppState }).state;
+      setState((data as { state: ClarityAppState }).state);
+    }
   };
 
   const handleQuickCommand = async (prompt: string) => {
@@ -845,6 +944,8 @@ export default function App() {
               onSendMessage={handleSendAssistantMessage}
               onApproveProposal={handleApproveProposal}
               onDismissProposal={handleDismissProposal}
+              onApproveAction={handleApproveProposedAction}
+              onDismissAction={handleDismissProposedAction}
             />
           )}
 

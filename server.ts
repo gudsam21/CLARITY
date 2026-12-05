@@ -184,6 +184,154 @@ async function startServer() {
     }
   });
 
+  app.post('/api/assistant/chat/stream', aiRateLimiter, async (req, res) => {
+    const { message } = req.body as { message?: string };
+    if (!message || typeof message !== 'string' || !message.trim()) {
+      res.status(400).json({ error: 'Please enter a message for CLARITY CORE.' });
+      return;
+    }
+    if (!isGeminiConfigured()) {
+      res.status(503).json({
+        error: 'GEMINI_API_KEY is not configured in environment secrets.',
+        aiConfigured: false,
+      });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const sendEvent = (event: string, payload: unknown) => {
+      res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    try {
+      const { saved, assistantMessage } = await withStateLock(async () => {
+        const current = loadClarityState();
+        const result = await runClarityCoreChat(message.trim(), current, {
+          onToolExecutions: (executions) => sendEvent('tools', { executions }),
+          onTextDelta: (delta) => sendEvent('delta', { text: delta }),
+        });
+        const persisted = saveClarityState(result.state);
+        return { saved: persisted, assistantMessage: result.assistantMessage };
+      });
+      sendEvent('done', { state: saved, assistantMessage, aiConfigured: true });
+      res.end();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to reach Gemini API.';
+      sendEvent('error', { error: msg, aiConfigured: isGeminiConfigured() });
+      res.end();
+    }
+  });
+
+  app.post('/api/assistant/actions/approve', async (req, res) => {
+    const { messageId, actionId } = req.body as { messageId?: string; actionId?: string };
+    if (!messageId || !actionId) {
+      res.status(400).json({ error: 'messageId and actionId are required.' });
+      return;
+    }
+
+    const outcome = await withStateLock(async () => {
+      let state = loadClarityState();
+      const msg = state.chatHistory.find((m) => m.id === messageId);
+      const action = msg?.proposedActions?.find((a) => a.id === actionId);
+      if (!msg || !action) {
+        return { status: 404 as const, error: 'Proposed action not found.' };
+      }
+      if (action.status !== 'pending') {
+        return { status: 409 as const, error: `Action has already been ${action.status}.` };
+      }
+
+      const nowIso = new Date().toISOString();
+      if (action.kind === 'create_task') {
+        const newTask = {
+          ...action.task,
+          id: `task_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+          status: 'todo' as const,
+          createdAt: nowIso,
+        };
+        state = {
+          ...state,
+          tasks: [newTask, ...state.tasks],
+        };
+        state = appendAudit(state, 'Productivity Agent', 'Confirmed AI task', newTask.title);
+      } else if (action.kind === 'create_goal_plan') {
+        const newGoal = {
+          ...action.goal,
+          id: `goal_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+          progress: 0,
+        };
+        state = {
+          ...state,
+          goals: [newGoal, ...state.goals],
+        };
+        state = appendAudit(state, 'CLARITY CORE', 'Confirmed AI goal plan', `${newGoal.title} (${newGoal.domain})`);
+      }
+
+      state = {
+        ...state,
+        chatHistory: state.chatHistory.map((m) =>
+          m.id === messageId && m.proposedActions
+            ? {
+                ...m,
+                proposedActions: m.proposedActions.map((a) =>
+                  a.id === actionId ? { ...a, status: 'approved' as const } : a
+                ),
+              }
+            : m
+        ),
+      };
+
+      return { status: 200 as const, saved: saveClarityState(state), action };
+    });
+
+    if (outcome.status !== 200) {
+      res.status(outcome.status).json({ error: outcome.error });
+      return;
+    }
+    res.json({ state: outcome.saved, action: outcome.action });
+  });
+
+  app.post('/api/assistant/actions/dismiss', async (req, res) => {
+    const { messageId, actionId } = req.body as { messageId?: string; actionId?: string };
+    if (!messageId || !actionId) {
+      res.status(400).json({ error: 'messageId and actionId are required.' });
+      return;
+    }
+
+    const outcome = await withStateLock(async () => {
+      let state = loadClarityState();
+      const msg = state.chatHistory.find((m) => m.id === messageId);
+      const action = msg?.proposedActions?.find((a) => a.id === actionId);
+      if (!msg || !action) {
+        return { status: 404 as const, error: 'Proposed action not found.' };
+      }
+
+      state = {
+        ...state,
+        chatHistory: state.chatHistory.map((m) =>
+          m.id === messageId && m.proposedActions
+            ? {
+                ...m,
+                proposedActions: m.proposedActions.map((a) =>
+                  a.id === actionId ? { ...a, status: 'dismissed' as const } : a
+                ),
+              }
+            : m
+        ),
+      };
+      return { status: 200 as const, saved: saveClarityState(state) };
+    });
+
+    if (outcome.status !== 200) {
+      res.status(outcome.status).json({ error: outcome.error });
+      return;
+    }
+    res.json({ state: outcome.saved });
+  });
+
   app.post('/api/calendar/propose', (req, res) => {
     const { prompt } = req.body as { prompt?: string };
     if (!prompt || typeof prompt !== 'string' || !prompt.trim()) {

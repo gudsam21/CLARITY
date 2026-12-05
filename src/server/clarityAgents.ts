@@ -1,4 +1,4 @@
-import { GoogleGenAI, ThinkingLevel, Type, type FunctionDeclaration } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type, type FunctionDeclaration, type GenerateContentParameters } from '@google/genai';
 import type {
   AgentId,
   AgentToolExecution,
@@ -8,6 +8,7 @@ import type {
   DecisionAnalysis,
   GoalDomain,
   Priority,
+  ProposedAction,
   ScheduleProposal,
 } from '../types/clarity';
 import { buildProposedSchedule, resolveTargetDate } from '../utils/scheduling';
@@ -155,8 +156,10 @@ const clarityToolDeclarations: FunctionDeclaration[] = [
 function buildSystemContextSummary(state: ClarityAppState): string {
   const today = new Date().toISOString().slice(0, 10);
   const workload = analyzeWorkloadAndEnergy(state.events, state.tasks, state.energyLogs, today);
-  const openTasks = state.tasks.filter((t) => t.status !== 'done').slice(0, 8);
-  const upcomingEvents = state.events.slice(0, 10);
+  const allOpenTasks = state.tasks.filter((t) => t.status !== 'done');
+  const openTasks = allOpenTasks.slice(0, 12);
+  const upcomingEvents = state.events.slice(0, 15);
+  const activeMemories = state.memories.slice(0, 20);
 
   return `You are CLARITY CORE, the central personal intelligence operating system coordinating 7 specialized agents:
 1. Decision Intelligence Agent
@@ -174,20 +177,48 @@ Communication Style: ${state.profile.communicationStyle}
 Interface Mode: ${state.settings.interfaceMode}
 Workload Status Today: ${workload.statusLabel} (${workload.scheduledHoursLabel} scheduled, avg energy ${workload.averageEnergy}/10, avg stress ${workload.averageStress}/10)
 
-User-Approved Memories:
-${state.memories.map((m) => `- [${m.category}] ${m.key}: ${m.value}`).join('\n')}
+User-Approved Memories (${activeMemories.length}/${state.memories.length}):
+${activeMemories.map((m) => `- [${m.category}] ${m.key}: ${m.value}`).join('\n')}
 
-Open Priority Tasks:
+Open Priority Tasks (${openTasks.length}/${allOpenTasks.length}):
 ${openTasks.map((t) => `- [${t.priority}] ${t.title} (due ${t.dueDate}, ${t.estimatedMinutes}m)`).join('\n')}
 
-Existing Calendar Events:
+Existing Calendar Events (${upcomingEvents.length}/${state.events.length}):
 ${upcomingEvents.map((e) => `- ${e.date} ${e.startTime}-${e.endTime}: ${e.title} (${e.category})`).join('\n')}
 
 Rules:
 - Be respectful, calm, clear, and explain WHY you recommend an action.
 - Never make medical diagnoses; frame stress/energy guidance as practical workload pacing and recovery habits.
-- When scheduling changes are requested, call propose_schedule so the user reviews and confirms before events are saved.
+- When scheduling changes, tasks, or goal plans are requested, call the corresponding tool so the user reviews and confirms before saving.
 - Distinguish facts, assumptions, predictions, and recommendations when analyzing decisions.`;
+}
+
+/**
+ * Selects up to maxTurns recent chat messages while enforcing a character budget (~4 chars/token).
+ */
+export function selectRecentChatContext(
+  chatHistory: ChatMessage[],
+  maxTurns = 12,
+  maxCharBudget = 8000
+): Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> {
+  const candidates = chatHistory.slice(-maxTurns);
+  const selected: ChatMessage[] = [];
+  let usedChars = 0;
+
+  for (let i = candidates.length - 1; i >= 0; i--) {
+    const msg = candidates[i];
+    const len = msg.content.length;
+    if (selected.length > 0 && usedChars + len > maxCharBudget) {
+      break;
+    }
+    selected.unshift(msg);
+    usedChars += len;
+  }
+
+  return selected.map((m) => ({
+    role: m.role === 'assistant' ? 'model' : 'user',
+    parts: [{ text: m.content }],
+  }));
 }
 
 function normalizePriority(val: unknown): Priority {
@@ -219,15 +250,35 @@ function normalizeDomain(val: unknown): GoalDomain {
   return match ?? 'Personal development';
 }
 
+export interface GeminiModelChunk {
+  text?: string;
+  functionCalls?: Array<{ id?: string; name?: string; args?: Record<string, unknown> }>;
+  candidates?: Array<{ content?: unknown }>;
+}
+
+export interface GeminiClientLike {
+  models: {
+    generateContent: (params: GenerateContentParameters) => Promise<GeminiModelChunk>;
+    generateContentStream?: (params: GenerateContentParameters) => Promise<AsyncIterable<GeminiModelChunk>>;
+  };
+}
+
+export interface RunClarityCoreChatOptions {
+  aiClient?: GeminiClientLike;
+  onTextDelta?: (delta: string) => void;
+  onToolExecutions?: (executions: AgentToolExecution[]) => void;
+}
+
 export async function runClarityCoreChat(
   userMessage: string,
-  currentState: ClarityAppState
+  currentState: ClarityAppState,
+  options: RunClarityCoreChatOptions = {}
 ): Promise<{
   state: ClarityAppState;
   assistantMessage: ChatMessage;
   aiConfigured: boolean;
 }> {
-  const ai = getGeminiClient();
+  const ai = options.aiClient ?? getGeminiClient();
   const today = new Date().toISOString().slice(0, 10);
   const nowIso = new Date().toISOString();
 
@@ -237,24 +288,68 @@ export async function runClarityCoreChat(
 
   let workingState = { ...currentState };
   const toolExecutions: AgentToolExecution[] = [];
+  const proposedActions: ProposedAction[] = [];
   let attachedProposal: ScheduleProposal | undefined;
 
-  const recentTurns = currentState.chatHistory.slice(-6).map((m) => ({
-    role: m.role === 'assistant' ? 'model' : 'user',
-    parts: [{ text: m.content }],
-  }));
+  const recentTurns = selectRecentChatContext(currentState.chatHistory);
 
-  const firstResponse = await ai.models.generateContent({
-    model: MODEL_NAME,
-    contents: [...recentTurns, { role: 'user', parts: [{ text: userMessage }] }],
-    config: {
-      systemInstruction: buildSystemContextSummary(workingState),
-      tools: [{ functionDeclarations: clarityToolDeclarations }],
-      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+  const runTurn = async (
+    params: GenerateContentParameters,
+    streamTokens: boolean
+  ): Promise<{
+    text: string;
+    functionCalls: Array<{ id?: string; name?: string; args?: Record<string, unknown> }>;
+    candidateContent?: unknown;
+  }> => {
+    if (streamTokens && ai.models.generateContentStream) {
+      const stream = await ai.models.generateContentStream(params);
+      let fullText = '';
+      const collectedCalls: Array<{ id?: string; name?: string; args?: Record<string, unknown> }> = [];
+      let lastCandidateContent: unknown;
+
+      for await (const chunk of stream) {
+        if (chunk.functionCalls?.length) {
+          collectedCalls.push(...chunk.functionCalls);
+        }
+        if (chunk.candidates?.[0]?.content) {
+          lastCandidateContent = chunk.candidates[0].content;
+        }
+        if (chunk.text) {
+          fullText += chunk.text;
+          if (collectedCalls.length === 0) {
+            options.onTextDelta?.(chunk.text);
+          }
+        }
+      }
+      return { text: fullText, functionCalls: collectedCalls, candidateContent: lastCandidateContent };
+    }
+
+    const res = await ai.models.generateContent(params);
+    const text = res.text ?? '';
+    if (streamTokens && text && !(res.functionCalls && res.functionCalls.length > 0)) {
+      options.onTextDelta?.(text);
+    }
+    return {
+      text,
+      functionCalls: res.functionCalls ?? [],
+      candidateContent: res.candidates?.[0]?.content,
+    };
+  };
+
+  const firstTurn = await runTurn(
+    {
+      model: MODEL_NAME,
+      contents: [...recentTurns, { role: 'user', parts: [{ text: userMessage }] }],
+      config: {
+        systemInstruction: buildSystemContextSummary(workingState),
+        tools: [{ functionDeclarations: clarityToolDeclarations }],
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+      },
     },
-  });
+    Boolean(options.onTextDelta)
+  );
 
-  const functionCalls = firstResponse.functionCalls ?? [];
+  const functionCalls = firstTurn.functionCalls;
   const functionResponses: Array<{
     id?: string;
     name: string;
@@ -262,8 +357,11 @@ export async function runClarityCoreChat(
   }> = [];
 
   for (const call of functionCalls) {
+    const callStarted = Date.now();
+    const callName = call.name || '';
     const args = (call.args ?? {}) as Record<string, unknown>;
-    if (call.name === 'propose_schedule') {
+
+    if (callName === 'propose_schedule') {
       const reqText = String(args.requestText || userMessage);
       const requestedDate =
         typeof args.targetDate === 'string' && ISO_DATE_RE.test(args.targetDate.trim())
@@ -285,13 +383,16 @@ export async function runClarityCoreChat(
         toolName: 'propose_schedule',
         summary: `Prepared ${proposal.proposedEvents.length} conflict-checked blocks for ${proposal.targetDate} (awaiting confirmation).`,
         timestamp: nowIso,
+        status: 'awaiting_confirmation',
+        durationMs: Date.now() - callStarted,
+        inputPreview: reqText.slice(0, 80),
       });
       functionResponses.push({
         id: call.id,
-        name: call.name,
-        response: { proposal },
+        name: callName,
+        response: { status: 'pending_confirmation', proposal },
       });
-    } else if (call.name === 'create_task') {
+    } else if (callName === 'create_task') {
       const title = String(args.title || 'New Task').trim() || 'New Task';
       const priority = normalizePriority(args.priority);
       const rawDue = typeof args.dueDate === 'string' ? args.dueDate.trim() : '';
@@ -301,34 +402,36 @@ export async function runClarityCoreChat(
         ? Math.max(10, Math.min(480, Math.round(rawMinutes)))
         : 45;
       const category = normalizeCategory(args.category);
-      const newTask = {
-        id: `task_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
-        title,
-        priority,
-        status: 'todo' as const,
-        dueDate,
-        estimatedMinutes,
-        category,
-        createdAt: nowIso,
+      const action: ProposedAction = {
+        id: `act_task_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+        kind: 'create_task',
+        status: 'pending',
+        summary: `Create task "${title}" (${priority} priority, due ${dueDate}, ${estimatedMinutes}m)`,
+        task: {
+          title,
+          priority,
+          dueDate,
+          estimatedMinutes,
+          category,
+        },
       };
-      workingState = {
-        ...workingState,
-        tasks: [newTask, ...workingState.tasks],
-      };
-      workingState = appendAudit(workingState, 'Productivity Agent', 'Created task', title);
+      proposedActions.push(action);
       toolExecutions.push({
         agentId: 'productivity',
         agentName: 'Productivity Agent',
         toolName: 'create_task',
-        summary: `Added "${title}" (${priority} priority, ${estimatedMinutes}m).`,
+        summary: `Staged task "${title}" (${priority} priority, ${estimatedMinutes}m) for confirmation.`,
         timestamp: nowIso,
+        status: 'awaiting_confirmation',
+        durationMs: Date.now() - callStarted,
+        inputPreview: title.slice(0, 80),
       });
       functionResponses.push({
         id: call.id,
-        name: call.name,
-        response: { created: newTask },
+        name: callName,
+        response: { status: 'pending_confirmation', proposedTask: action.task },
       });
-    } else if (call.name === 'log_energy_stress') {
+    } else if (callName === 'log_energy_stress') {
       const energyLevel = Math.max(1, Math.min(10, Math.round(Number(args.energyLevel || 6))));
       const stressLevel = Math.max(1, Math.min(10, Math.round(Number(args.stressLevel || 5))));
       const note = String(args.note || 'Logged via CLARITY CORE');
@@ -357,13 +460,16 @@ export async function runClarityCoreChat(
         toolName: 'log_energy_stress',
         summary: `Recorded Energy ${energyLevel}/10 · Stress ${stressLevel}/10 (${assessment.statusLabel}).`,
         timestamp: nowIso,
+        status: 'executed',
+        durationMs: Date.now() - callStarted,
+        inputPreview: `E:${energyLevel} S:${stressLevel}`,
       });
       functionResponses.push({
         id: call.id,
-        name: call.name,
+        name: callName,
         response: { entry, assessment },
       });
-    } else if (call.name === 'create_goal_plan') {
+    } else if (callName === 'create_goal_plan') {
       const title = String(args.title || 'Personal Goal').trim() || 'Personal Goal';
       const domain = normalizeDomain(args.domain);
       const description = String(args.description || '').trim();
@@ -371,46 +477,59 @@ export async function runClarityCoreChat(
         ? args.milestones.map((m) => String(m).trim()).filter(Boolean)
         : [];
       const milestoneTitles = parsedMilestones.length > 0 ? parsedMilestones : ['Define initial step'];
-      const newGoal = {
-        id: `goal_${Date.now()}`,
-        title,
-        domain,
-        description,
-        targetDate: resolveTargetDate('next week', today),
-        priority: 'high' as const,
-        progress: 0,
-        milestones: milestoneTitles.map((m, idx) => ({
-          id: `ms_${Date.now()}_${idx}`,
-          title: m,
-          completed: false,
-          dueDate: resolveTargetDate('next week', today),
-        })),
-        aiRecommendations: ['Break milestone 1 into a 45-minute scheduled block this week.'],
+      const targetDate = resolveTargetDate('next week', today);
+      const action: ProposedAction = {
+        id: `act_goal_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+        kind: 'create_goal_plan',
+        status: 'pending',
+        summary: `Create goal "${title}" in ${domain} with ${milestoneTitles.length} milestones`,
+        goal: {
+          title,
+          domain,
+          description,
+          targetDate,
+          priority: 'high',
+          milestones: milestoneTitles.map((m, idx) => ({
+            id: `ms_${Date.now()}_${idx}`,
+            title: m,
+            completed: false,
+            dueDate: targetDate,
+          })),
+          aiRecommendations: ['Break milestone 1 into a 45-minute scheduled block this week.'],
+        },
       };
-      workingState = {
-        ...workingState,
-        goals: [newGoal, ...workingState.goals],
-      };
-      workingState = appendAudit(workingState, 'CLARITY CORE', 'Created life goal', `${title} (${domain})`);
+      proposedActions.push(action);
       toolExecutions.push({
         agentId: 'productivity',
         agentName: 'Productivity Agent',
         toolName: 'create_goal_plan',
-        summary: `Created "${title}" in ${domain} with ${newGoal.milestones.length} milestones.`,
+        summary: `Staged goal "${title}" in ${domain} (${milestoneTitles.length} milestones) for confirmation.`,
         timestamp: nowIso,
+        status: 'awaiting_confirmation',
+        durationMs: Date.now() - callStarted,
+        inputPreview: title.slice(0, 80),
       });
       functionResponses.push({
         id: call.id,
-        name: call.name,
-        response: { goal: newGoal },
+        name: callName,
+        response: { status: 'pending_confirmation', proposedGoal: action.goal },
       });
-    } else if (call.name === 'remember_preference') {
+    } else if (callName === 'remember_preference') {
       const key = String(args.key || 'Preference').trim() || 'Preference';
       const value = String(args.value || '').trim();
       if (!value) {
+        toolExecutions.push({
+          agentId: 'digital',
+          agentName: 'CLARITY Memory',
+          toolName: 'remember_preference',
+          summary: `Skipped empty preference "${key}".`,
+          timestamp: nowIso,
+          status: 'blocked',
+          durationMs: Date.now() - callStarted,
+        });
         functionResponses.push({
           id: call.id,
-          name: call.name,
+          name: callName,
           response: { skipped: true, reason: 'Preference value was empty.' },
         });
         continue;
@@ -439,40 +558,65 @@ export async function runClarityCoreChat(
         toolName: 'remember_preference',
         summary: `Saved "${key}" to personal AI memory.`,
         timestamp: nowIso,
+        status: 'executed',
+        durationMs: Date.now() - callStarted,
+        inputPreview: key.slice(0, 80),
       });
       functionResponses.push({
         id: call.id,
-        name: call.name,
+        name: callName,
         response: { saved: mem },
+      });
+    } else if (callName) {
+      toolExecutions.push({
+        agentId: 'digital',
+        agentName: 'CLARITY CORE Guard',
+        toolName: callName,
+        summary: `Blocked unrecognized tool "${callName}".`,
+        timestamp: nowIso,
+        status: 'blocked',
+        durationMs: Date.now() - callStarted,
+      });
+      functionResponses.push({
+        id: call.id,
+        name: callName,
+        response: { error: `Tool "${callName}" is not permitted.` },
       });
     }
   }
 
-  let finalText = firstResponse.text ?? '';
-  if (functionCalls.length > 0 && firstResponse.candidates?.[0]?.content) {
-    const secondResponse = await ai.models.generateContent({
-      model: MODEL_NAME,
-      contents: [
-        ...recentTurns,
-        { role: 'user', parts: [{ text: userMessage }] },
-        firstResponse.candidates[0].content,
-        {
-          role: 'user',
-          parts: functionResponses.map((fr) => ({
-            functionResponse: {
-              id: fr.id,
-              name: fr.name,
-              response: fr.response,
-            },
-          })),
+  if (toolExecutions.length > 0) {
+    options.onToolExecutions?.(toolExecutions);
+  }
+
+  let finalText = firstTurn.text;
+  if (functionCalls.length > 0 && firstTurn.candidateContent) {
+    const secondTurn = await runTurn(
+      {
+        model: MODEL_NAME,
+        contents: [
+          ...recentTurns,
+          { role: 'user', parts: [{ text: userMessage }] },
+          firstTurn.candidateContent,
+          {
+            role: 'user',
+            parts: functionResponses.map((fr) => ({
+              functionResponse: {
+                id: fr.id,
+                name: fr.name,
+                response: fr.response,
+              },
+            })),
+          },
+        ],
+        config: {
+          systemInstruction: buildSystemContextSummary(workingState),
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
         },
-      ],
-      config: {
-        systemInstruction: buildSystemContextSummary(workingState),
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
       },
-    });
-    finalText = secondResponse.text ?? finalText;
+      Boolean(options.onTextDelta)
+    );
+    finalText = secondTurn.text || finalText;
   }
 
   const userMsg: ChatMessage = {
@@ -493,6 +637,7 @@ export async function runClarityCoreChat(
         : 'Synthesized personal context, schedule, and priorities directly.',
     toolExecutions,
     proposedSchedule: attachedProposal,
+    proposedActions: proposedActions.length > 0 ? proposedActions : undefined,
   };
 
   workingState = {
@@ -510,9 +655,10 @@ export async function runClarityCoreChat(
 export async function runDecisionIntelligenceAgent(
   title: string,
   context: string,
-  state: ClarityAppState
+  state: ClarityAppState,
+  aiClient?: GeminiClientLike
 ): Promise<DecisionAnalysis> {
-  const ai = getGeminiClient();
+  const ai = aiClient ?? getGeminiClient();
   if (!ai) {
     throw new Error('GEMINI_API_KEY is not configured in environment secrets.');
   }
@@ -615,7 +761,8 @@ Strictly distinguish between verified facts from the prompt, assumptions made, p
 export async function runSpecializedAgent(
   agentId: AgentId,
   input: string,
-  state: ClarityAppState
+  state: ClarityAppState,
+  aiClient?: GeminiClientLike
 ): Promise<{
   agentId: AgentId;
   headline: string;
@@ -623,7 +770,7 @@ export async function runSpecializedAgent(
   structuredActions: Array<{ label: string; detail: string }>;
   cautionNote?: string;
 }> {
-  const ai = getGeminiClient();
+  const ai = aiClient ?? getGeminiClient();
   if (!ai) {
     throw new Error('GEMINI_API_KEY is not configured in environment secrets.');
   }
@@ -686,8 +833,11 @@ export async function runSpecializedAgent(
   };
 }
 
-export async function generateLiveDailyBriefing(state: ClarityAppState): Promise<ClarityAppState['dailyBriefing']> {
-  const ai = getGeminiClient();
+export async function generateLiveDailyBriefing(
+  state: ClarityAppState,
+  aiClient?: GeminiClientLike
+): Promise<ClarityAppState['dailyBriefing']> {
+  const ai = aiClient ?? getGeminiClient();
   const today = new Date().toISOString().slice(0, 10);
   if (!ai) {
     throw new Error('GEMINI_API_KEY is not configured in environment secrets.');

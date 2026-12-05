@@ -221,7 +221,26 @@ export interface AgentToolExecution {
   toolName: string;
   summary: string;
   timestamp: string;
+  status?: 'executed' | 'awaiting_confirmation' | 'blocked';
+  durationMs?: number;
+  inputPreview?: string;
 }
+
+export type ProposedAction =
+  | {
+      id: string;
+      kind: 'create_task';
+      status: 'pending' | 'approved' | 'dismissed';
+      summary: string;
+      task: Omit<TaskItem, 'id' | 'createdAt' | 'status'>;
+    }
+  | {
+      id: string;
+      kind: 'create_goal_plan';
+      status: 'pending' | 'approved' | 'dismissed';
+      summary: string;
+      goal: Omit<GoalItem, 'id' | 'progress'>;
+    };
 
 export interface ChatMessage {
   id: string;
@@ -231,6 +250,7 @@ export interface ChatMessage {
   reasoning?: string;
   toolExecutions?: AgentToolExecution[];
   proposedSchedule?: ScheduleProposal;
+  proposedActions?: ProposedAction[];
   isSimulated?: boolean;
 }
 
