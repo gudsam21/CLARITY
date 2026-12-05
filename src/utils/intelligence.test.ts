@@ -1,6 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { advanceRevisionDate, analyzeWorkloadAndEnergy, computeFocusHoursForDate } from './intelligence';
+import { createInitialSeedState } from '../data/seedData';
+import {
+  advanceRevisionDate,
+  analyzeWorkloadAndEnergy,
+  buildIntelligenceMapData,
+  computeFocusHoursForDate,
+} from './intelligence';
 import type { CalendarEvent, EnergyStressLog, TaskItem } from '../types/clarity';
 
 test('analyzeWorkloadAndEnergy detects elevated load and recommends recovery when stress is high', () => {
@@ -48,4 +54,38 @@ test('advanceRevisionDate schedules spaced intervals across completed milestones
   assert.equal(advanceRevisionDate('2026-12-05', 1), '2026-12-06');
   assert.equal(advanceRevisionDate('2026-12-05', 2), '2026-12-08');
   assert.equal(advanceRevisionDate('2026-12-05', 3), '2026-12-12');
+});
+
+test('buildIntelligenceMapData renders all entities within bounds and links cross-domain edges', () => {
+  const seed = createInitialSeedState('2026-12-05');
+  const map = buildIntelligenceMapData(seed);
+
+  // 1 core + 4 goals + 3 projects + 1 decision + 1 learning + 1 energy + 1 schedule = 12 nodes
+  assert.equal(map.nodes.length, 12);
+  for (const node of map.nodes) {
+    assert.ok(node.x >= 100 && node.x <= map.width - 100, `node ${node.id} x out of bounds: ${node.x}`);
+    assert.ok(node.y >= 40 && node.y <= map.height - 40, `node ${node.id} y out of bounds: ${node.y}`);
+  }
+
+  // Ensure zero overlapping node bounding boxes (188x56 cards)
+  for (let i = 0; i < map.nodes.length; i++) {
+    for (let j = i + 1; j < map.nodes.length; j++) {
+      const a = map.nodes[i];
+      const b = map.nodes[j];
+      const overlapX = Math.abs(a.x - b.x) < 190;
+      const overlapY = Math.abs(a.y - b.y) < 58;
+      assert.equal(
+        overlapX && overlapY,
+        false,
+        `Nodes "${a.id}" (${a.x},${a.y}) and "${b.id}" (${b.x},${b.y}) overlap`
+      );
+    }
+  }
+
+  // Verify cross-domain edges exist with non-empty relations
+  const goalToProject = map.edges.find((e) => e.from === 'goal:goal_1' && e.to === 'project:proj_1');
+  assert.equal(goalToProject?.relation, 'executed by');
+
+  const eduToLearning = map.edges.find((e) => e.from === 'goal:goal_2' && e.to === 'learning:learn_1');
+  assert.equal(eduToLearning?.relation, 'advances');
 });

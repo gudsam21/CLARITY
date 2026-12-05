@@ -1198,6 +1198,7 @@ export default function App() {
                   settings: { ...prev.settings, gamificationEnabled: enabled },
                 }))
               }
+              onNavigate={setActiveSection}
             />
           )}
 

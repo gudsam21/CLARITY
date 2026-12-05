@@ -1,7 +1,7 @@
 import { useState } from 'react';
-import { Award, BarChart3, Network, Sparkles } from 'lucide-react';
-import type { ClarityAppState } from '../types/clarity';
-import { buildIntelligenceMapData } from '../utils/intelligence';
+import { ArrowUpRight, Award, BarChart3, Network, Sparkles, ZoomIn, ZoomOut } from 'lucide-react';
+import type { ClarityAppState, NavSection } from '../types/clarity';
+import { buildIntelligenceMapData, type IntelligenceNode } from '../utils/intelligence';
 import { BADGE_CATALOG, evaluateConsistency, getLevelInfo, LEVELS } from '../utils/progression';
 import { timeToMinutes } from '../utils/scheduling';
 
@@ -9,16 +9,53 @@ interface InsightsViewProps {
   state: ClarityAppState;
   onCompleteDailyChallenge: () => void;
   onToggleGamification: (enabled: boolean) => void;
+  onNavigate?: (section: NavSection) => void;
 }
+
+type KindFilter = 'all' | 'goal' | 'project' | 'decision' | 'learning' | 'ops';
+
+const KIND_BADGE_CLASS: Record<IntelligenceNode['kind'], string> = {
+  core: 'bg-blue-600/15 text-blue-600 dark:text-blue-400',
+  goal: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300',
+  project: 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300',
+  decision: 'bg-violet-500/15 text-violet-700 dark:text-violet-300',
+  learning: 'bg-amber-500/15 text-amber-700 dark:text-amber-300',
+  energy: 'bg-rose-500/15 text-rose-700 dark:text-rose-300',
+  schedule: 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300',
+};
 
 export function InsightsView({
   state,
   onCompleteDailyChallenge,
   onToggleGamification,
+  onNavigate,
 }: InsightsViewProps) {
   const mapData = buildIntelligenceMapData(state);
   const [selectedNodeId, setSelectedNodeId] = useState('core');
-  const selectedNode = mapData.nodes.find((n) => n.id === selectedNodeId) ?? mapData.nodes[0];
+  const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
+  const [hoveredEdgeIdx, setHoveredEdgeIdx] = useState<number | null>(null);
+  const [kindFilter, setKindFilter] = useState<KindFilter>('all');
+  const [zoom, setZoom] = useState(1);
+
+  const visibleNodes = mapData.nodes.filter((n) => {
+    if (kindFilter === 'all' || n.kind === 'core') return true;
+    if (kindFilter === 'ops') return n.kind === 'energy' || n.kind === 'schedule';
+    return n.kind === kindFilter;
+  });
+  const visibleIds = new Set(visibleNodes.map((n) => n.id));
+  const visibleEdges = mapData.edges.filter((e) => visibleIds.has(e.from) && visibleIds.has(e.to));
+
+  const focusNodeId = hoveredNodeId ?? selectedNodeId;
+  const connectedNodeIds = new Set<string>([focusNodeId]);
+  for (const e of visibleEdges) {
+    if (e.from === focusNodeId) connectedNodeIds.add(e.to);
+    if (e.to === focusNodeId) connectedNodeIds.add(e.from);
+  }
+
+  const selectedNode = visibleNodes.find((n) => n.id === selectedNodeId) ?? mapData.nodes[0];
+  const selectedConnections = mapData.edges.filter(
+    (e) => e.from === selectedNode.id || e.to === selectedNode.id
+  );
 
   const levelInfo = getLevelInfo(state.gamification.xp);
   const consistency = evaluateConsistency(state.gamification.completedDates);
@@ -52,52 +89,170 @@ export function InsightsView({
                 Personal Intelligence Map
               </h1>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Visual connections between your goals, projects, schedule, decisions, and energy state.
+                Interactive graph of all {mapData.nodes.length} life nodes and {mapData.edges.length} cross-domain connections.
               </p>
             </div>
           </div>
-          {selectedNode && (
-            <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs dark:border-white/10 dark:bg-white/[0.03]">
-              <span className="font-semibold text-slate-900 dark:text-white">{selectedNode.label}:</span>{' '}
-              <span className="text-slate-600 dark:text-slate-300">{selectedNode.detail}</span>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-white/5" role="group" aria-label="Filter map entities">
+              {([
+                { id: 'all', label: 'All' },
+                { id: 'goal', label: 'Goals' },
+                { id: 'project', label: 'Projects' },
+                { id: 'decision', label: 'Decisions' },
+                { id: 'learning', label: 'Learning' },
+                { id: 'ops', label: 'Schedule & Energy' },
+              ] as const).map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => setKindFilter(f.id)}
+                  className={`rounded-md px-2.5 py-1 text-xs font-medium ${
+                    kindFilter === f.id
+                      ? 'bg-blue-600 text-white'
+                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white'
+                  }`}
+                >
+                  {f.label}
+                </button>
+              ))}
             </div>
-          )}
+
+            <div className="flex items-center gap-1 rounded-lg border border-slate-200 px-1.5 py-1 dark:border-white/10">
+              <button
+                type="button"
+                onClick={() => setZoom((z) => Math.max(0.75, Number((z - 0.15).toFixed(2))))}
+                aria-label="Zoom out map"
+                className="rounded p-1 text-slate-500 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-white/5"
+              >
+                <ZoomOut className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setZoom(1)}
+                className="px-1 font-mono text-[11px] text-slate-600 dark:text-slate-300"
+              >
+                {Math.round(zoom * 100)}%
+              </button>
+              <button
+                type="button"
+                onClick={() => setZoom((z) => Math.min(1.45, Number((z + 0.15).toFixed(2))))}
+                aria-label="Zoom in map"
+                className="rounded p-1 text-slate-500 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-white/5"
+              >
+                <ZoomIn className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
         </div>
 
-        <div className="mt-4 overflow-x-auto">
+        {selectedNode && (
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs dark:border-white/10 dark:bg-white/[0.03]">
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
+              <span className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${KIND_BADGE_CLASS[selectedNode.kind]}`}>
+                {selectedNode.kind}
+              </span>
+              <span className="font-semibold text-slate-900 dark:text-white">{selectedNode.label}</span>
+              <span className="text-slate-600 dark:text-slate-300">— {selectedNode.detail}</span>
+              <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                ({selectedConnections.length} links)
+              </span>
+            </div>
+            {selectedNode.targetSection && onNavigate && (
+              <button
+                type="button"
+                onClick={() => onNavigate(selectedNode.targetSection!)}
+                className="inline-flex items-center gap-1 rounded-md bg-blue-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-blue-500 shrink-0"
+              >
+                Open View
+                <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            )}
+          </div>
+        )}
+
+        <div className="mt-4 overflow-auto rounded-xl border border-slate-200/70 bg-slate-50/40 p-2 dark:border-white/5 dark:bg-black/20">
           <svg
-            viewBox="0 0 720 370"
-            className="mx-auto h-[320px] w-full max-w-[820px]"
+            viewBox={`0 0 ${mapData.width} ${mapData.height}`}
+            style={{ width: `${Math.round(zoom * 100)}%` }}
+            className="mx-auto min-h-[380px] min-w-[680px] transition-all"
             role="img"
-            aria-label="Personal Intelligence Map connecting CLARITY CORE to goals, projects, schedule, decisions, and energy"
+            aria-label="Personal Intelligence Map connecting CLARITY CORE to goals, projects, learning, schedule, decisions, and energy"
           >
-            {mapData.edges.map((edge, idx) => {
-              const fromNode = mapData.nodes.find((n) => n.id === edge.from);
-              const toNode = mapData.nodes.find((n) => n.id === edge.to);
+            {visibleEdges.map((edge, idx) => {
+              const fromNode = visibleNodes.find((n) => n.id === edge.from);
+              const toNode = visibleNodes.find((n) => n.id === edge.to);
               if (!fromNode || !toNode) return null;
+              const isHighlighted =
+                hoveredEdgeIdx === idx || edge.from === focusNodeId || edge.to === focusNodeId;
+              const midX = (fromNode.x + toNode.x) / 2;
+              const midY = (fromNode.y + toNode.y) / 2;
               return (
-                <line
-                  key={idx}
-                  x1={fromNode.x}
-                  y1={fromNode.y}
-                  x2={toNode.x}
-                  y2={toNode.y}
-                  stroke="currentColor"
-                  className="text-blue-500/35 dark:text-blue-400/30"
-                  strokeWidth={edge.weight * 2.5}
-                />
+                <g
+                  key={`${edge.from}_${edge.to}_${idx}`}
+                  onMouseEnter={() => setHoveredEdgeIdx(idx)}
+                  onMouseLeave={() => setHoveredEdgeIdx(null)}
+                >
+                  <line
+                    x1={fromNode.x}
+                    y1={fromNode.y}
+                    x2={toNode.x}
+                    y2={toNode.y}
+                    stroke="currentColor"
+                    className={
+                      isHighlighted
+                        ? 'text-blue-500 dark:text-cyan-400'
+                        : 'text-slate-300 dark:text-white/15'
+                    }
+                    strokeWidth={isHighlighted ? edge.weight * 3 : edge.weight * 1.8}
+                  />
+                  {isHighlighted && (() => {
+                    const pillWidth = Math.max(82, Math.round(edge.relation.length * 6.4 + 18));
+                    return (
+                      <g transform={`translate(${midX}, ${midY})`}>
+                        <rect
+                          x={-pillWidth / 2}
+                          y={-9}
+                          width={pillWidth}
+                          height={18}
+                          rx={6}
+                          className="fill-white stroke-blue-400 dark:fill-[#0B0E16] dark:stroke-cyan-500/60"
+                          strokeWidth={1}
+                        />
+                        <text
+                          textAnchor="middle"
+                          y={3}
+                          className="font-mono text-[9px] fill-slate-700 dark:fill-cyan-200"
+                        >
+                          {edge.relation}
+                        </text>
+                      </g>
+                    );
+                  })()}
+                </g>
               );
             })}
 
-            {mapData.nodes.map((node) => {
+            {visibleNodes.map((node) => {
               const active = node.id === selectedNodeId;
+              const connected = connectedNodeIds.has(node.id);
               const isCore = node.kind === 'core';
               return (
                 <g
                   key={node.id}
                   transform={`translate(${node.x}, ${node.y})`}
                   onClick={() => setSelectedNodeId(node.id)}
-                  className="cursor-pointer"
+                  onMouseEnter={() => setHoveredNodeId(node.id)}
+                  onMouseLeave={() => setHoveredNodeId(null)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      setSelectedNodeId(node.id);
+                    }
+                  }}
+                  style={{ opacity: connected ? 1 : 0.45 }}
+                  className="cursor-pointer transition-opacity"
                   role="button"
                   tabIndex={0}
                   aria-label={`${node.label} (${node.metric})`}
@@ -111,9 +266,9 @@ export function InsightsView({
                     className={
                       active
                         ? 'fill-blue-600 stroke-blue-400'
-                        : 'fill-slate-100 stroke-slate-300 dark:fill-[#141A26] dark:stroke-white/15'
+                        : 'fill-white stroke-slate-300 dark:fill-[#141A26] dark:stroke-white/15'
                     }
-                    strokeWidth={1.5}
+                    strokeWidth={active ? 2 : 1.5}
                   />
                   <text
                     textAnchor="middle"
