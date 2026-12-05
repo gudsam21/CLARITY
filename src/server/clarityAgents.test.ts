@@ -128,6 +128,66 @@ test('runClarityCoreChat streams deltas and tool events when generateContentStre
   assert.equal(result.assistantMessage.content, 'Hello CLARITY');
 });
 
+test('runClarityCoreChat preserves functionCall candidate parts when trailing stream chunk has empty text', async () => {
+  const seed = createInitialSeedState('2026-12-05');
+  const deltas: string[] = [];
+  let turn = 0;
+  let secondTurnContents: unknown[] = [];
+
+  const mockStreamToolsClient: GeminiClientLike = {
+    models: {
+      generateContent: async () => ({ text: 'unused' }),
+      generateContentStream: async (params) => {
+        turn += 1;
+        if (turn === 1) {
+          return {
+            async *[Symbol.asyncIterator]() {
+              yield {
+                functionCalls: [{ id: 'c1', name: 'create_task', args: { title: 'Verify stream', priority: 'high' } }],
+                candidates: [
+                  {
+                    content: {
+                      role: 'model',
+                      parts: [
+                        {
+                          functionCall: { name: 'create_task', args: { title: 'Verify stream', priority: 'high' }, id: 'c1' },
+                          thoughtSignature: 'sig123',
+                        },
+                      ],
+                    },
+                  },
+                ],
+              };
+              yield {
+                candidates: [{ content: { role: 'model', parts: [{ text: '' }] } }],
+              };
+            },
+          };
+        }
+        secondTurnContents = params.contents as unknown[];
+        return {
+          async *[Symbol.asyncIterator]() {
+            yield { text: 'Staged for review.' };
+          },
+        };
+      },
+    },
+  };
+
+  const result = await runClarityCoreChat('Create task Verify stream', seed, {
+    aiClient: mockStreamToolsClient,
+    onTextDelta: (d) => deltas.push(d),
+  });
+
+  assert.equal(deltas.join(''), 'Staged for review.');
+  assert.equal(result.assistantMessage.proposedActions?.length, 1);
+  const modelTurn = secondTurnContents[secondTurnContents.length - 2] as {
+    parts?: Array<{ functionCall?: unknown; thoughtSignature?: string }>;
+  };
+  assert.ok(modelTurn?.parts?.[0]?.functionCall);
+  assert.equal(modelTurn?.parts?.[0]?.thoughtSignature, 'sig123');
+});
+
 test('runDecisionIntelligenceAgent and runSpecializedAgent handle fenced JSON and throw GeminiOutputParseError on invalid JSON', async () => {
   const seed = createInitialSeedState('2026-12-05');
 

@@ -305,23 +305,45 @@ export async function runClarityCoreChat(
       const stream = await ai.models.generateContentStream(params);
       let fullText = '';
       const collectedCalls: Array<{ id?: string; name?: string; args?: Record<string, unknown> }> = [];
-      let lastCandidateContent: unknown;
+      const candidateParts: Array<Record<string, unknown>> = [];
 
       for await (const chunk of stream) {
         if (chunk.functionCalls?.length) {
           collectedCalls.push(...chunk.functionCalls);
         }
-        if (chunk.candidates?.[0]?.content) {
-          lastCandidateContent = chunk.candidates[0].content;
+        const content = chunk.candidates?.[0]?.content as
+          | { parts?: Array<Record<string, unknown>> }
+          | undefined;
+        if (content?.parts?.length) {
+          for (const part of content.parts) {
+            const isEmptyText =
+              typeof part.text === 'string' &&
+              part.text === '' &&
+              !part.functionCall &&
+              !part.thoughtSignature;
+            if (!isEmptyText) {
+              candidateParts.push(part);
+            }
+          }
         }
-        if (chunk.text) {
-          fullText += chunk.text;
+        const chunkText =
+          content?.parts
+            ?.filter((p) => typeof p.text === 'string' && p.text.length > 0 && !p.thought)
+            .map((p) => String(p.text))
+            .join('') ??
+          (!chunk.functionCalls?.length ? (chunk.text ?? '') : '');
+        if (chunkText) {
+          fullText += chunkText;
           if (collectedCalls.length === 0) {
-            options.onTextDelta?.(chunk.text);
+            options.onTextDelta?.(chunkText);
           }
         }
       }
-      return { text: fullText, functionCalls: collectedCalls, candidateContent: lastCandidateContent };
+      return {
+        text: fullText,
+        functionCalls: collectedCalls,
+        candidateContent: candidateParts.length > 0 ? { role: 'model', parts: candidateParts } : undefined,
+      };
     }
 
     const res = await ai.models.generateContent(params);
