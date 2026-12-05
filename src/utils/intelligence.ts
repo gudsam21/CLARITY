@@ -1,5 +1,5 @@
 import type { CalendarEvent, ClarityAppState, EnergyStressLog, TaskItem } from '../types/clarity';
-import { timeToMinutes } from './scheduling';
+import { addDaysISO, expandEventsForRange, timeToMinutes } from './scheduling';
 
 export interface WorkloadAssessment {
   scheduledMinutes: number;
@@ -192,4 +192,24 @@ export function buildIntelligenceMapData(state: ClarityAppState): {
   edges.push({ from: 'energy_1', to: 'schedule_1', weight: 0.7 });
 
   return { nodes, edges };
+}
+
+/**
+ * Computes deep-focus / study / work hours scheduled on targetDate (including recurring blocks).
+ */
+export function computeFocusHoursForDate(events: CalendarEvent[], targetDate: string): number {
+  const expanded = expandEventsForRange(events, targetDate, targetDate);
+  const focusMinutes = expanded
+    .filter((e) => e.category === 'focus' || e.category === 'study' || e.category === 'work')
+    .reduce((acc, ev) => acc + Math.max(0, timeToMinutes(ev.endTime) - timeToMinutes(ev.startTime)), 0);
+  return Number((focusMinutes / 60).toFixed(1));
+}
+
+/**
+ * Advances a spaced-revision date using a gentle 1 -> 3 -> 7 -> 14 day cadence.
+ */
+export function advanceRevisionDate(fromIsoDate: string, completedCount: number): string {
+  const intervals = [1, 3, 7, 14];
+  const stepDays = intervals[Math.min(intervals.length - 1, Math.max(0, completedCount - 1))];
+  return addDaysISO(fromIsoDate, stepDays);
 }

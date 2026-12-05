@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useCallback, useRef } from 'react';
 import {
   Activity,
   Bell,
@@ -7,6 +7,7 @@ import {
   CheckSquare,
   Compass,
   FolderKanban,
+  GraduationCap,
   Home,
   Menu,
   Moon,
@@ -18,6 +19,7 @@ import {
 } from 'lucide-react';
 import type {
   AgentId,
+  AgentToolExecution,
   CalendarEvent,
   ClarityAppState,
   GoalItem,
@@ -28,7 +30,9 @@ import type {
   TaskItem,
 } from './types/clarity';
 import { createInitialSeedState } from './data/seedData';
-import { calculateTaskXp } from './utils/progression';
+import { calculateTaskXp, syncProjectProgress } from './utils/progression';
+import { advanceRevisionDate, computeFocusHoursForDate } from './utils/intelligence';
+import { detectConflicts, findAvailableSlots, minutesToTime } from './utils/scheduling';
 import { UI_COPY } from './utils/i18n';
 import { LandingGate } from './components/LandingGate';
 import { CommandCenterView } from './components/CommandCenterView';
@@ -38,6 +42,7 @@ import { CalendarView } from './components/CalendarView';
 import { TasksView, ProjectsView } from './components/TasksProjectsView';
 import { DecisionsView } from './components/DecisionsView';
 import { GoalsView } from './components/GoalsView';
+import { LearningHabitsView } from './components/LearningHabitsView';
 import { InsightsView } from './components/InsightsView';
 import { SettingsView } from './components/SettingsView';
 
@@ -50,6 +55,7 @@ const NAV_ITEMS: Array<{ id: NavSection; icon: typeof Home }> = [
   { id: 'decisions', icon: Scale },
   { id: 'projects', icon: FolderKanban },
   { id: 'goals', icon: Compass },
+  { id: 'learning', icon: GraduationCap },
   { id: 'insights', icon: Activity },
   { id: 'settings', icon: Settings },
 ];
@@ -62,14 +68,24 @@ export default function App() {
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
   const [toastMessage, setToastMessage] = useState('');
+  const stateRef = useRef<ClarityAppState>(state);
+  const persistQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    stateRef.current = state;
+  }, [state]);
 
   const autostart =
     typeof window !== 'undefined' &&
     new URLSearchParams(window.location.search).get('autostart') === '1';
 
   const notifyToast = useCallback((msg: string) => {
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+    }
     setToastMessage(msg);
-    setTimeout(() => setToastMessage(''), 3200);
+    toastTimerRef.current = setTimeout(() => setToastMessage(''), 3200);
   }, []);
 
   // Load initial persisted state from Express backend
@@ -111,17 +127,39 @@ export default function App() {
     root.lang = state.settings.language;
   }, [state.settings.theme, state.settings.textSize, state.settings.language]);
 
-  const persistState = useCallback((updater: (prev: ClarityAppState) => ClarityAppState) => {
-    setState((prev) => {
-      const next = updater(prev);
-      fetch('/api/state', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(next),
-      }).catch(() => {});
-      return next;
-    });
-  }, []);
+  const persistState = useCallback(
+    (updater: (prev: ClarityAppState) => ClarityAppState) => {
+      const rawNext = updater(stateRef.current);
+      const today = new Date().toISOString().slice(0, 10);
+      const next: ClarityAppState = {
+        ...rawNext,
+        projects: syncProjectProgress(rawNext.projects, rawNext.tasks),
+        digitalHabits: {
+          ...rawNext.digitalHabits,
+          focusHoursToday: computeFocusHoursForDate(rawNext.events, today),
+        },
+      };
+      stateRef.current = next;
+      setState(next);
+
+      persistQueueRef.current = persistQueueRef.current
+        .then(async () => {
+          const res = await fetch('/api/state', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(next),
+          });
+          if (!res.ok) {
+            const payload = await res.json().catch(() => ({}));
+            throw new Error((payload as { error?: string }).error || 'Failed to save changes.');
+          }
+        })
+        .catch((err) => {
+          notifyToast(err instanceof Error ? err.message : 'Unable to save changes to server.');
+        });
+    },
+    [notifyToast]
+  );
 
   const handleOnboardingComplete = (config: {
     name: string;
@@ -145,19 +183,117 @@ export default function App() {
     }));
   };
 
-  // Assistant Chat
-  const handleSendAssistantMessage = async (message: string) => {
-    const res = await fetch('/api/assistant/chat', {
+  // Assistant Chat (Streaming SSE + Confirmation Workflows)
+  const handleSendAssistantMessage = async (
+    message: string,
+    streamHandlers?: {
+      onDelta?: (delta: string) => void;
+      onTools?: (executions: AgentToolExecution[]) => void;
+    }
+  ) => {
+    const res = await fetch('/api/assistant/chat/stream', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ message }),
     });
-    const data = await res.json();
-    if (!res.ok) {
-      throw new Error(data.error || 'CLARITY CORE could not complete that request.');
+
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('text/event-stream')) {
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error((data as { error?: string }).error || 'CLARITY CORE could not complete that request.');
+      }
+      if ((data as { state?: ClarityAppState }).state) {
+        stateRef.current = (data as { state: ClarityAppState }).state;
+        setState((data as { state: ClarityAppState }).state);
+      }
+      setAiConfigured(Boolean((data as { aiConfigured?: boolean }).aiConfigured));
+      return;
     }
-    if (data.state) setState(data.state);
-    setAiConfigured(Boolean(data.aiConfigured));
+
+    const reader = res.body?.getReader();
+    if (!reader) throw new Error('Streaming response unavailable.');
+
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let currentEvent = 'message';
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      const blocks = buffer.split('\n\n');
+      buffer = blocks.pop() ?? '';
+
+      for (const block of blocks) {
+        let dataLine = '';
+        for (const line of block.split('\n')) {
+          if (line.startsWith('event:')) {
+            currentEvent = line.slice(6).trim();
+          } else if (line.startsWith('data:')) {
+            dataLine += line.slice(5).trim();
+          }
+        }
+        if (!dataLine) continue;
+        const payload = JSON.parse(dataLine) as {
+          text?: string;
+          executions?: AgentToolExecution[];
+          state?: ClarityAppState;
+          aiConfigured?: boolean;
+          error?: string;
+        };
+
+        if (currentEvent === 'tools' && payload.executions) {
+          streamHandlers?.onTools?.(payload.executions);
+        } else if (currentEvent === 'delta' && payload.text) {
+          streamHandlers?.onDelta?.(payload.text);
+        } else if (currentEvent === 'done') {
+          if (payload.state) {
+            stateRef.current = payload.state;
+            setState(payload.state);
+          }
+          setAiConfigured(Boolean(payload.aiConfigured));
+        } else if (currentEvent === 'error') {
+          throw new Error(payload.error || 'CLARITY CORE streaming error.');
+        }
+      }
+    }
+  };
+
+  const handleApproveProposedAction = async (messageId: string, actionId: string) => {
+    const res = await fetch('/api/assistant/actions/approve', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ messageId, actionId }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      notifyToast((data as { error?: string }).error || 'Unable to confirm action.');
+      return;
+    }
+    if ((data as { state?: ClarityAppState }).state) {
+      stateRef.current = (data as { state: ClarityAppState }).state;
+      setState((data as { state: ClarityAppState }).state);
+    }
+    notifyToast('Confirmed and saved to CLARITY workspace.');
+  };
+
+  const handleDismissProposedAction = async (messageId: string, actionId: string) => {
+    const res = await fetch('/api/assistant/actions/dismiss', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ messageId, actionId }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      notifyToast((data as { error?: string }).error || 'Unable to dismiss action.');
+      return;
+    }
+    if ((data as { state?: ClarityAppState }).state) {
+      stateRef.current = (data as { state: ClarityAppState }).state;
+      setState((data as { state: ClarityAppState }).state);
+    }
   };
 
   const handleQuickCommand = async (prompt: string) => {
@@ -188,18 +324,8 @@ export default function App() {
       throw new Error(data.conflicts?.join(' ') || data.error || 'Unable to save schedule.');
     }
     if (data.state) {
-      const updatedChat = (data.state as ClarityAppState).chatHistory.map((m) =>
-        m.proposedSchedule?.id === proposal.id
-          ? { ...m, proposedSchedule: { ...m.proposedSchedule, status: 'approved' as const } }
-          : m
-      );
-      const synced = { ...(data.state as ClarityAppState), chatHistory: updatedChat };
-      setState(synced);
-      fetch('/api/state', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(synced),
-      }).catch(() => {});
+      stateRef.current = data.state;
+      setState(data.state);
     }
     notifyToast(`Added ${data.addedCount} scheduled session(s) to Calendar.`);
   };
@@ -216,6 +342,11 @@ export default function App() {
   };
 
   const handleAddEvent = (event: Omit<CalendarEvent, 'id'>) => {
+    const conflicts = detectConflicts([event], stateRef.current.events);
+    if (conflicts.length > 0) {
+      notifyToast(conflicts[0]);
+      return;
+    }
     persistState((prev) => ({
       ...prev,
       events: [...prev.events, { ...event, id: `ev_${Date.now()}` }],
@@ -224,6 +355,17 @@ export default function App() {
   };
 
   const handleMoveEvent = (eventId: string, newDate: string) => {
+    const target = stateRef.current.events.find((e) => e.id === eventId);
+    if (!target || target.date === newDate) return;
+    const conflicts = detectConflicts(
+      [{ date: newDate, startTime: target.startTime, endTime: target.endTime, title: target.title }],
+      stateRef.current.events,
+      eventId
+    );
+    if (conflicts.length > 0) {
+      notifyToast(conflicts[0]);
+      return;
+    }
     persistState((prev) => ({
       ...prev,
       events: prev.events.map((e) => (e.id === eventId ? { ...e, date: newDate } : e)),
@@ -256,12 +398,12 @@ export default function App() {
     notifyToast(`Task added: ${task.title}`);
   };
 
-  const handleToggleTask = (taskId: string) => {
+  const handleUpdateTaskStatus = (taskId: string, nextStatus: TaskItem['status']) => {
     const today = new Date().toISOString().slice(0, 10);
     persistState((prev) => {
       const target = prev.tasks.find((t) => t.id === taskId);
-      if (!target) return prev;
-      const completing = target.status !== 'done';
+      if (!target || target.status === nextStatus) return prev;
+      const completing = target.status !== 'done' && nextStatus === 'done';
       const xpGain =
         completing && prev.settings.gamificationEnabled
           ? calculateTaskXp(target.priority, target.estimatedMinutes)
@@ -272,8 +414,8 @@ export default function App() {
           t.id === taskId
             ? {
                 ...t,
-                status: completing ? 'done' : 'todo',
-                completedAt: completing ? new Date().toISOString() : undefined,
+                status: nextStatus,
+                completedAt: nextStatus === 'done' ? new Date().toISOString() : undefined,
               }
             : t
         ),
@@ -287,6 +429,52 @@ export default function App() {
         },
       };
     });
+  };
+
+  const handleToggleTask = (taskId: string) => {
+    const target = stateRef.current.tasks.find((t) => t.id === taskId);
+    if (!target) return;
+    handleUpdateTaskStatus(taskId, target.status === 'done' ? 'todo' : 'done');
+  };
+
+  const handleScheduleTask = (task: TaskItem) => {
+    const today = new Date().toISOString().slice(0, 10);
+    const targetDate = task.dueDate && task.dueDate >= today ? task.dueDate : today;
+    const startHour = Number(stateRef.current.profile.preferredWorkingHours.start.split(':')[0] || 8);
+    const endHour = Number(stateRef.current.profile.preferredWorkingHours.end.split(':')[0] || 20);
+    const slots = findAvailableSlots(
+      targetDate,
+      stateRef.current.events,
+      startHour,
+      Math.max(startHour + 4, endHour)
+    );
+    const duration = Math.max(15, Math.min(240, task.estimatedMinutes || 45));
+    const slot = slots.find((s) => s.endMinutes - s.startMinutes >= duration);
+    if (!slot) {
+      notifyToast(`No open ${duration}m window found on ${targetDate} within working hours.`);
+      return;
+    }
+    const startTime = minutesToTime(slot.startMinutes);
+    const endTime = minutesToTime(slot.startMinutes + duration);
+    persistState((prev) => ({
+      ...prev,
+      events: [
+        ...prev.events,
+        {
+          id: `ev_${Date.now()}`,
+          title: task.title,
+          date: targetDate,
+          startTime,
+          endTime,
+          category: task.category,
+          priority: task.priority,
+          recurring: 'none',
+          notes: task.description || 'Scheduled from Tasks',
+          source: 'clarity_scheduler',
+        },
+      ],
+    }));
+    notifyToast(`Scheduled "${task.title}" on ${targetDate} (${startTime}–${endTime}).`);
   };
 
   const handleDeleteTask = (taskId: string) => {
@@ -409,6 +597,148 @@ export default function App() {
     }
   };
 
+  // Learning Tracks & Digital Habits
+  const handleAddLearningTrack = (
+    subject: string,
+    firstModuleTitle: string,
+    durationMins: number,
+    nextRevisionDate: string
+  ) => {
+    persistState((prev) => ({
+      ...prev,
+      learningTracks: [
+        {
+          id: `learn_${Date.now()}`,
+          subject,
+          nextRevisionDate,
+          modules: [
+            {
+              id: `lm_${Date.now()}`,
+              title: firstModuleTitle,
+              durationMins,
+              completed: false,
+            },
+          ],
+        },
+        ...prev.learningTracks,
+      ],
+    }));
+    notifyToast(`Added learning track "${subject}".`);
+  };
+
+  const handleAddLearningModule = (trackId: string, title: string, durationMins = 45) => {
+    persistState((prev) => ({
+      ...prev,
+      learningTracks: prev.learningTracks.map((tr) =>
+        tr.id === trackId
+          ? {
+              ...tr,
+              modules: [
+                ...tr.modules,
+                { id: `lm_${Date.now()}`, title, durationMins, completed: false },
+              ],
+            }
+          : tr
+      ),
+    }));
+    notifyToast(`Added study module "${title}".`);
+  };
+
+  const handleToggleLearningModule = (trackId: string, moduleId: string) => {
+    const today = new Date().toISOString().slice(0, 10);
+    persistState((prev) => {
+      let xpGain = 0;
+      const learningTracks = prev.learningTracks.map((tr) => {
+        if (tr.id !== trackId) return tr;
+        const targetMod = tr.modules.find((m) => m.id === moduleId);
+        const completing = targetMod ? !targetMod.completed : false;
+        const modules = tr.modules.map((m) =>
+          m.id === moduleId ? { ...m, completed: !m.completed } : m
+        );
+        const doneCount = modules.filter((m) => m.completed).length;
+        if (completing && targetMod && prev.settings.gamificationEnabled) {
+          xpGain = calculateTaskXp('medium', targetMod.durationMins);
+        }
+        return {
+          ...tr,
+          modules,
+          nextRevisionDate: completing ? advanceRevisionDate(today, doneCount) : tr.nextRevisionDate,
+        };
+      });
+
+      return {
+        ...prev,
+        learningTracks,
+        gamification: {
+          ...prev.gamification,
+          xp: prev.gamification.xp + xpGain,
+          completedDates:
+            xpGain > 0 && !prev.gamification.completedDates.includes(today)
+              ? [...prev.gamification.completedDates, today]
+              : prev.gamification.completedDates,
+        },
+      };
+    });
+  };
+
+  const handleDeleteLearningTrack = (trackId: string) => {
+    persistState((prev) => ({
+      ...prev,
+      learningTracks: prev.learningTracks.filter((tr) => tr.id !== trackId),
+    }));
+  };
+
+  const handleScheduleRevision = (
+    _trackId: string,
+    moduleTitle: string,
+    durationMins: number,
+    targetDate: string
+  ) => {
+    const today = new Date().toISOString().slice(0, 10);
+    const date = targetDate && targetDate >= today ? targetDate : today;
+    const startHour = Number(stateRef.current.profile.preferredWorkingHours.start.split(':')[0] || 8);
+    const endHour = Number(stateRef.current.profile.preferredWorkingHours.end.split(':')[0] || 20);
+    const slots = findAvailableSlots(
+      date,
+      stateRef.current.events,
+      startHour,
+      Math.max(startHour + 4, endHour)
+    );
+    const slot = slots.find((s) => s.endMinutes - s.startMinutes >= durationMins);
+    if (!slot) {
+      notifyToast(`No open ${durationMins}m study slot found on ${date}.`);
+      return;
+    }
+    const startTime = minutesToTime(slot.startMinutes);
+    const endTime = minutesToTime(slot.startMinutes + durationMins);
+    persistState((prev) => ({
+      ...prev,
+      events: [
+        ...prev.events,
+        {
+          id: `ev_${Date.now()}`,
+          title: moduleTitle,
+          date,
+          startTime,
+          endTime,
+          category: 'study',
+          priority: 'high',
+          recurring: 'none',
+          notes: 'Spaced revision scheduled from Learning & Habits',
+          source: 'clarity_scheduler',
+        },
+      ],
+    }));
+    notifyToast(`Scheduled "${moduleTitle}" on ${date} (${startTime}–${endTime}).`);
+  };
+
+  const handleUpdateDigitalHabits = (updates: Partial<ClarityAppState['digitalHabits']>) => {
+    persistState((prev) => ({
+      ...prev,
+      digitalHabits: { ...prev.digitalHabits, ...updates },
+    }));
+  };
+
   // Energy & Agents
   const handleLogEnergy = (energyLevel: number, stressLevel: number, note = 'Command Center check-in') => {
     persistState((prev) => ({
@@ -442,8 +772,13 @@ export default function App() {
 
   const handleRefreshBriefing = async () => {
     const res = await fetch('/api/briefing/refresh', { method: 'POST' });
-    const data = await res.json();
-    if (res.ok && data.state) {
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      notifyToast((data as { error?: string }).error || 'Could not refresh daily briefing.');
+      return;
+    }
+    if (data.state) {
+      stateRef.current = data.state;
       setState(data.state);
       notifyToast('Daily briefing refreshed.');
     }
@@ -474,9 +809,15 @@ export default function App() {
 
   const handleResetDemo = async () => {
     const res = await fetch('/api/state/reset', { method: 'POST' });
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      notifyToast((data as { error?: string }).error || 'Unable to reset workspace.');
+      return;
+    }
     if (data.state) {
-      setState({ ...data.state, profile: { ...data.state.profile, onboarded: true } });
+      const next = { ...data.state, profile: { ...data.state.profile, onboarded: true } };
+      stateRef.current = next;
+      setState(next);
       notifyToast('Workspace reset to default demo state.');
     }
   };
@@ -611,7 +952,7 @@ export default function App() {
       {/* Main Content Shell */}
       <div className="flex flex-1 flex-col lg:pl-60 min-w-0">
         {/* Top Header */}
-        <header className="sticky top-0 z-30 flex h-14 sm:h-16 items-center justify-between gap-4 border-b border-slate-200 bg-white/95 px-4 sm:px-6 dark:border-white/10 dark:bg-[#090B10]/95">
+        <header className="sticky top-0 z-30 flex h-14 sm:h-16 items-center justify-between gap-4 border-b border-slate-200 bg-white px-4 sm:px-6 dark:border-white/10 dark:bg-[#090B10]">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
@@ -754,6 +1095,8 @@ export default function App() {
               onSendMessage={handleSendAssistantMessage}
               onApproveProposal={handleApproveProposal}
               onDismissProposal={handleDismissProposal}
+              onApproveAction={handleApproveProposedAction}
+              onDismissAction={handleDismissProposedAction}
             />
           )}
 
@@ -771,6 +1114,14 @@ export default function App() {
                   category,
                 })
               }
+              onAddLearningModule={(title, durationMins) => {
+                const activeTrack = stateRef.current.learningTracks[0];
+                if (activeTrack) {
+                  handleAddLearningModule(activeTrack.id, title, durationMins);
+                } else {
+                  handleAddLearningTrack('General Study Track', title, durationMins ?? 45, new Date().toISOString().slice(0, 10));
+                }
+              }}
               onLogEnergy={(e, s, note) => handleLogEnergy(e, s, note)}
               onNavigate={setActiveSection}
             />
@@ -792,6 +1143,8 @@ export default function App() {
               state={state}
               onAddTask={handleAddTask}
               onToggleTask={handleToggleTask}
+              onUpdateTaskStatus={handleUpdateTaskStatus}
+              onScheduleTask={handleScheduleTask}
               onDeleteTask={handleDeleteTask}
             />
           )}
@@ -823,6 +1176,18 @@ export default function App() {
             />
           )}
 
+          {activeSection === 'learning' && (
+            <LearningHabitsView
+              state={state}
+              onAddTrack={handleAddLearningTrack}
+              onAddModule={handleAddLearningModule}
+              onToggleModule={handleToggleLearningModule}
+              onDeleteTrack={handleDeleteLearningTrack}
+              onScheduleRevision={handleScheduleRevision}
+              onUpdateDigitalHabits={handleUpdateDigitalHabits}
+            />
+          )}
+
           {activeSection === 'insights' && (
             <InsightsView
               state={state}
@@ -841,25 +1206,58 @@ export default function App() {
               state={state}
               onUpdateProfile={(profile) => persistState((prev) => ({ ...prev, profile }))}
               onUpdateSettings={(settings) => persistState((prev) => ({ ...prev, settings }))}
-              onAddMemory={(mem: Omit<MemoryItem, 'id' | 'approvedAt'>) =>
-                persistState((prev) => ({
-                  ...prev,
-                  memories: [
-                    {
-                      ...mem,
-                      id: `mem_${Date.now()}`,
-                      approvedAt: new Date().toISOString(),
-                    },
-                    ...prev.memories,
-                  ],
-                }))
-              }
-              onDeleteMemory={(id) =>
-                persistState((prev) => ({
-                  ...prev,
-                  memories: prev.memories.filter((m) => m.id !== id),
-                }))
-              }
+              onAddMemory={async (mem: Omit<MemoryItem, 'id' | 'approvedAt'>) => {
+                const res = await fetch('/api/memories', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify(mem),
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) {
+                  notifyToast((data as { error?: string }).error || 'Could not save memory.');
+                  return;
+                }
+                if (data.state) {
+                  stateRef.current = data.state;
+                  setState(data.state);
+                  notifyToast(`Saved memory "${mem.key}".`);
+                }
+              }}
+              onUpdateMemory={async (
+                id: string,
+                updates: Partial<Pick<MemoryItem, 'key' | 'value' | 'category'>>
+              ) => {
+                const res = await fetch(`/api/memories/${encodeURIComponent(id)}`, {
+                  method: 'PATCH',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify(updates),
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) {
+                  notifyToast((data as { error?: string }).error || 'Could not update memory.');
+                  return;
+                }
+                if (data.state) {
+                  stateRef.current = data.state;
+                  setState(data.state);
+                  notifyToast('Memory updated.');
+                }
+              }}
+              onDeleteMemory={async (id: string) => {
+                const res = await fetch(`/api/memories/${encodeURIComponent(id)}`, {
+                  method: 'DELETE',
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) {
+                  notifyToast((data as { error?: string }).error || 'Could not delete memory.');
+                  return;
+                }
+                if (data.state) {
+                  stateRef.current = data.state;
+                  setState(data.state);
+                  notifyToast('Memory deleted.');
+                }
+              }}
               onResetDemo={handleResetDemo}
             />
           )}

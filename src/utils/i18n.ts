@@ -12,6 +12,7 @@ export const UI_COPY: Record<
       decisions: string;
       projects: string;
       goals: string;
+      learning: string;
       insights: string;
       settings: string;
     };
@@ -35,6 +36,7 @@ export const UI_COPY: Record<
       decisions: 'Decisions',
       projects: 'Projects',
       goals: 'Goals',
+      learning: 'Learning & Habits',
       insights: 'Insights',
       settings: 'Settings',
     },
@@ -57,6 +59,7 @@ export const UI_COPY: Record<
       decisions: 'Decisiones',
       projects: 'Proyectos',
       goals: 'Metas',
+      learning: 'Aprendizaje',
       insights: 'Analíticas',
       settings: 'Ajustes',
     },
@@ -79,6 +82,7 @@ export const UI_COPY: Record<
       decisions: 'Décisions',
       projects: 'Projets',
       goals: 'Objectifs',
+      learning: 'Apprentissage',
       insights: 'Analyses',
       settings: 'Paramètres',
     },

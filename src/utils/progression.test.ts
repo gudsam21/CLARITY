@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { calculateTaskXp, evaluateConsistency, getLevelInfo } from './progression';
+import { calculateTaskXp, evaluateConsistency, getLevelInfo, syncProjectProgress } from './progression';
+import type { ProjectItem, TaskItem } from '../types/clarity';
 
 test('getLevelInfo resolves correct level titles and progress bounds', () => {
   const lvl1 = getLevelInfo(100);
@@ -28,4 +29,18 @@ test('evaluateConsistency tracks active days gently without punitive resets', ()
   const res = evaluateConsistency(['2026-11-10', '2026-11-12', '2026-11-14', '2026-11-15', '2026-11-16']);
   assert.equal(res.totalActiveDays, 5);
   assert.equal(res.rhythmLabel, 'Steady Rhythm');
+});
+
+test('syncProjectProgress recalculates progress from linked tasks and preserves unlinked projects', () => {
+  const projects: ProjectItem[] = [
+    { id: 'p1', title: 'Linked', summary: '', status: 'active', targetDate: '2026-12-20', progress: 0, color: '#3B82F6' },
+    { id: 'p2', title: 'Unlinked', summary: '', status: 'planning', targetDate: '2026-12-20', progress: 25, color: '#10B981' },
+  ];
+  const tasks: TaskItem[] = [
+    { id: 't1', title: 'A', priority: 'high', status: 'done', dueDate: '2026-12-05', estimatedMinutes: 30, projectId: 'p1', category: 'work', createdAt: '2026-12-05' },
+    { id: 't2', title: 'B', priority: 'medium', status: 'in_progress', dueDate: '2026-12-06', estimatedMinutes: 30, projectId: 'p1', category: 'work', createdAt: '2026-12-05' },
+  ];
+  const synced = syncProjectProgress(projects, tasks);
+  assert.equal(synced[0]?.progress, 50);
+  assert.equal(synced[1]?.progress, 25);
 });

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { analyzeWorkloadAndEnergy } from './intelligence';
+import { advanceRevisionDate, analyzeWorkloadAndEnergy, computeFocusHoursForDate } from './intelligence';
 import type { CalendarEvent, EnergyStressLog, TaskItem } from '../types/clarity';
 
 test('analyzeWorkloadAndEnergy detects elevated load and recommends recovery when stress is high', () => {
@@ -33,4 +33,19 @@ test('analyzeWorkloadAndEnergy returns Balanced on moderate schedules', () => {
   const report = analyzeWorkloadAndEnergy(events, tasks, logs, '2026-11-16');
   assert.equal(report.overloaded, false);
   assert.equal(report.statusLabel, 'Balanced');
+});
+
+test('computeFocusHoursForDate totals focus, study, and work blocks including recurring events', () => {
+  const events: CalendarEvent[] = [
+    { id: '1', title: 'Deep Work', date: '2026-12-05', startTime: '08:30', endTime: '10:30', category: 'focus', priority: 'high' },
+    { id: '2', title: 'Daily Study', date: '2026-12-01', startTime: '18:00', endTime: '19:00', category: 'study', priority: 'medium', recurring: 'daily' },
+    { id: '3', title: 'Break', date: '2026-12-05', startTime: '10:30', endTime: '11:00', category: 'break', priority: 'low' },
+  ];
+  assert.equal(computeFocusHoursForDate(events, '2026-12-05'), 3);
+});
+
+test('advanceRevisionDate schedules spaced intervals across completed milestones', () => {
+  assert.equal(advanceRevisionDate('2026-12-05', 1), '2026-12-06');
+  assert.equal(advanceRevisionDate('2026-12-05', 2), '2026-12-08');
+  assert.equal(advanceRevisionDate('2026-12-05', 3), '2026-12-12');
 });
