@@ -7,6 +7,7 @@ export type NavSection =
   | 'decisions'
   | 'projects'
   | 'goals'
+  | 'learning'
   | 'insights'
   | 'settings';
 

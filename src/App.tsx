@@ -7,6 +7,7 @@ import {
   CheckSquare,
   Compass,
   FolderKanban,
+  GraduationCap,
   Home,
   Menu,
   Moon,
@@ -30,6 +31,7 @@ import type {
 } from './types/clarity';
 import { createInitialSeedState } from './data/seedData';
 import { calculateTaskXp, syncProjectProgress } from './utils/progression';
+import { advanceRevisionDate, computeFocusHoursForDate } from './utils/intelligence';
 import { detectConflicts, findAvailableSlots, minutesToTime } from './utils/scheduling';
 import { UI_COPY } from './utils/i18n';
 import { LandingGate } from './components/LandingGate';
@@ -40,6 +42,7 @@ import { CalendarView } from './components/CalendarView';
 import { TasksView, ProjectsView } from './components/TasksProjectsView';
 import { DecisionsView } from './components/DecisionsView';
 import { GoalsView } from './components/GoalsView';
+import { LearningHabitsView } from './components/LearningHabitsView';
 import { InsightsView } from './components/InsightsView';
 import { SettingsView } from './components/SettingsView';
 
@@ -52,6 +55,7 @@ const NAV_ITEMS: Array<{ id: NavSection; icon: typeof Home }> = [
   { id: 'decisions', icon: Scale },
   { id: 'projects', icon: FolderKanban },
   { id: 'goals', icon: Compass },
+  { id: 'learning', icon: GraduationCap },
   { id: 'insights', icon: Activity },
   { id: 'settings', icon: Settings },
 ];
@@ -126,9 +130,14 @@ export default function App() {
   const persistState = useCallback(
     (updater: (prev: ClarityAppState) => ClarityAppState) => {
       const rawNext = updater(stateRef.current);
+      const today = new Date().toISOString().slice(0, 10);
       const next: ClarityAppState = {
         ...rawNext,
         projects: syncProjectProgress(rawNext.projects, rawNext.tasks),
+        digitalHabits: {
+          ...rawNext.digitalHabits,
+          focusHoursToday: computeFocusHoursForDate(rawNext.events, today),
+        },
       };
       stateRef.current = next;
       setState(next);
@@ -588,6 +597,148 @@ export default function App() {
     }
   };
 
+  // Learning Tracks & Digital Habits
+  const handleAddLearningTrack = (
+    subject: string,
+    firstModuleTitle: string,
+    durationMins: number,
+    nextRevisionDate: string
+  ) => {
+    persistState((prev) => ({
+      ...prev,
+      learningTracks: [
+        {
+          id: `learn_${Date.now()}`,
+          subject,
+          nextRevisionDate,
+          modules: [
+            {
+              id: `lm_${Date.now()}`,
+              title: firstModuleTitle,
+              durationMins,
+              completed: false,
+            },
+          ],
+        },
+        ...prev.learningTracks,
+      ],
+    }));
+    notifyToast(`Added learning track "${subject}".`);
+  };
+
+  const handleAddLearningModule = (trackId: string, title: string, durationMins = 45) => {
+    persistState((prev) => ({
+      ...prev,
+      learningTracks: prev.learningTracks.map((tr) =>
+        tr.id === trackId
+          ? {
+              ...tr,
+              modules: [
+                ...tr.modules,
+                { id: `lm_${Date.now()}`, title, durationMins, completed: false },
+              ],
+            }
+          : tr
+      ),
+    }));
+    notifyToast(`Added study module "${title}".`);
+  };
+
+  const handleToggleLearningModule = (trackId: string, moduleId: string) => {
+    const today = new Date().toISOString().slice(0, 10);
+    persistState((prev) => {
+      let xpGain = 0;
+      const learningTracks = prev.learningTracks.map((tr) => {
+        if (tr.id !== trackId) return tr;
+        const targetMod = tr.modules.find((m) => m.id === moduleId);
+        const completing = targetMod ? !targetMod.completed : false;
+        const modules = tr.modules.map((m) =>
+          m.id === moduleId ? { ...m, completed: !m.completed } : m
+        );
+        const doneCount = modules.filter((m) => m.completed).length;
+        if (completing && targetMod && prev.settings.gamificationEnabled) {
+          xpGain = calculateTaskXp('medium', targetMod.durationMins);
+        }
+        return {
+          ...tr,
+          modules,
+          nextRevisionDate: completing ? advanceRevisionDate(today, doneCount) : tr.nextRevisionDate,
+        };
+      });
+
+      return {
+        ...prev,
+        learningTracks,
+        gamification: {
+          ...prev.gamification,
+          xp: prev.gamification.xp + xpGain,
+          completedDates:
+            xpGain > 0 && !prev.gamification.completedDates.includes(today)
+              ? [...prev.gamification.completedDates, today]
+              : prev.gamification.completedDates,
+        },
+      };
+    });
+  };
+
+  const handleDeleteLearningTrack = (trackId: string) => {
+    persistState((prev) => ({
+      ...prev,
+      learningTracks: prev.learningTracks.filter((tr) => tr.id !== trackId),
+    }));
+  };
+
+  const handleScheduleRevision = (
+    _trackId: string,
+    moduleTitle: string,
+    durationMins: number,
+    targetDate: string
+  ) => {
+    const today = new Date().toISOString().slice(0, 10);
+    const date = targetDate && targetDate >= today ? targetDate : today;
+    const startHour = Number(stateRef.current.profile.preferredWorkingHours.start.split(':')[0] || 8);
+    const endHour = Number(stateRef.current.profile.preferredWorkingHours.end.split(':')[0] || 20);
+    const slots = findAvailableSlots(
+      date,
+      stateRef.current.events,
+      startHour,
+      Math.max(startHour + 4, endHour)
+    );
+    const slot = slots.find((s) => s.endMinutes - s.startMinutes >= durationMins);
+    if (!slot) {
+      notifyToast(`No open ${durationMins}m study slot found on ${date}.`);
+      return;
+    }
+    const startTime = minutesToTime(slot.startMinutes);
+    const endTime = minutesToTime(slot.startMinutes + durationMins);
+    persistState((prev) => ({
+      ...prev,
+      events: [
+        ...prev.events,
+        {
+          id: `ev_${Date.now()}`,
+          title: moduleTitle,
+          date,
+          startTime,
+          endTime,
+          category: 'study',
+          priority: 'high',
+          recurring: 'none',
+          notes: 'Spaced revision scheduled from Learning & Habits',
+          source: 'clarity_scheduler',
+        },
+      ],
+    }));
+    notifyToast(`Scheduled "${moduleTitle}" on ${date} (${startTime}–${endTime}).`);
+  };
+
+  const handleUpdateDigitalHabits = (updates: Partial<ClarityAppState['digitalHabits']>) => {
+    persistState((prev) => ({
+      ...prev,
+      digitalHabits: { ...prev.digitalHabits, ...updates },
+    }));
+  };
+
   // Energy & Agents
   const handleLogEnergy = (energyLevel: number, stressLevel: number, note = 'Command Center check-in') => {
     persistState((prev) => ({
@@ -801,7 +952,7 @@ export default function App() {
       {/* Main Content Shell */}
       <div className="flex flex-1 flex-col lg:pl-60 min-w-0">
         {/* Top Header */}
-        <header className="sticky top-0 z-30 flex h-14 sm:h-16 items-center justify-between gap-4 border-b border-slate-200 bg-white/95 px-4 sm:px-6 dark:border-white/10 dark:bg-[#090B10]/95">
+        <header className="sticky top-0 z-30 flex h-14 sm:h-16 items-center justify-between gap-4 border-b border-slate-200 bg-white px-4 sm:px-6 dark:border-white/10 dark:bg-[#090B10]">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
@@ -963,6 +1114,14 @@ export default function App() {
                   category,
                 })
               }
+              onAddLearningModule={(title, durationMins) => {
+                const activeTrack = stateRef.current.learningTracks[0];
+                if (activeTrack) {
+                  handleAddLearningModule(activeTrack.id, title, durationMins);
+                } else {
+                  handleAddLearningTrack('General Study Track', title, durationMins ?? 45, new Date().toISOString().slice(0, 10));
+                }
+              }}
               onLogEnergy={(e, s, note) => handleLogEnergy(e, s, note)}
               onNavigate={setActiveSection}
             />
@@ -1014,6 +1173,18 @@ export default function App() {
               onAddGoal={handleAddGoal}
               onToggleMilestone={handleToggleMilestone}
               onConvertGoalToTasks={handleConvertGoalToTasks}
+            />
+          )}
+
+          {activeSection === 'learning' && (
+            <LearningHabitsView
+              state={state}
+              onAddTrack={handleAddLearningTrack}
+              onAddModule={handleAddLearningModule}
+              onToggleModule={handleToggleLearningModule}
+              onDeleteTrack={handleDeleteLearningTrack}
+              onScheduleRevision={handleScheduleRevision}
+              onUpdateDigitalHabits={handleUpdateDigitalHabits}
             />
           )}
 

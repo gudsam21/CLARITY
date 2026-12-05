@@ -286,7 +286,7 @@ export function SettingsView({
             type="text"
             value={memKey}
             onChange={(e) => setMemKey(e.target.value)}
-            placeholder="Label (e.g., Focus sprint length)"
+            placeholder="Label (e.g., Sprint length)"
             aria-label="Memory key"
             className="sm:col-span-3 rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 text-xs text-slate-900 dark:border-white/15 dark:bg-white/[0.04] dark:text-white"
           />

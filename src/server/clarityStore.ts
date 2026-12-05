@@ -3,6 +3,7 @@ import path from 'path';
 import type { ClarityAppState } from '../types/clarity';
 import { createInitialSeedState } from '../data/seedData';
 import { evaluateUnlockedBadges, syncProjectProgress } from '../utils/progression';
+import { computeFocusHoursForDate } from '../utils/intelligence';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const DB_FILE = path.join(DATA_DIR, 'clarity-db.json');
@@ -58,8 +59,17 @@ export function loadClarityState(): ClarityAppState {
 
 export function saveClarityState(state: ClarityAppState): ClarityAppState {
   ensureDataDir();
+  const today = new Date().toISOString().slice(0, 10);
   const projects = syncProjectProgress(state.projects, state.tasks);
-  const synced: ClarityAppState = { ...state, projects };
+  const focusHoursToday = computeFocusHoursForDate(state.events, today);
+  const synced: ClarityAppState = {
+    ...state,
+    projects,
+    digitalHabits: {
+      ...state.digitalHabits,
+      focusHoursToday,
+    },
+  };
   const next: ClarityAppState = {
     ...synced,
     gamification: {

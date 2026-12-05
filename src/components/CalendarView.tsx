@@ -499,13 +499,13 @@ export function CalendarView({
                           key={ev.id}
                           draggable
                           onDragStart={() => setDraggedEventId(ev.sourceEventId)}
-                          className={`cursor-grab rounded-lg border p-2 text-xs ${CATEGORY_STYLE[ev.category]}`}
+                          className={`cursor-grab overflow-hidden rounded-lg border p-2 text-xs ${CATEGORY_STYLE[ev.category]}`}
                         >
                           <div className="font-mono text-[10px] tabular-nums opacity-85">
                             {ev.startTime}–{ev.endTime}
                             {ev.recurring && ev.recurring !== 'none' ? ` · ${ev.recurring}` : ''}
                           </div>
-                          <div className="mt-0.5 font-medium leading-snug">{ev.title}</div>
+                          <div className="mt-0.5 break-words font-medium leading-snug">{ev.title}</div>
                           <div className="mt-1 flex justify-end">
                             <button
                               type="button"

@@ -27,6 +27,7 @@ interface AgentsViewProps {
     cautionNote?: string;
   }>;
   onQuickAddTask: (title: string, category: 'focus' | 'study' | 'work' | 'health') => void;
+  onAddLearningModule?: (title: string, durationMins?: number) => void;
   onLogEnergy: (energy: number, stress: number, note: string) => void;
   onNavigate: (section: NavSection) => void;
 }
@@ -130,6 +131,7 @@ export function AgentsView({
   aiConfigured,
   onRunAgent,
   onQuickAddTask,
+  onAddLearningModule,
   onLogEnergy,
   onNavigate,
 }: AgentsViewProps) {
@@ -419,14 +421,26 @@ export function AgentsView({
                           <div className="text-xs font-semibold text-slate-900 dark:text-white">{act.label}</div>
                           <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">{act.detail}</p>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => onQuickAddTask(act.label, selectedId === 'learning' ? 'study' : 'work')}
-                          className="mt-2.5 inline-flex items-center gap-1 self-start text-xs font-medium text-blue-600 hover:text-blue-500 dark:text-blue-400"
-                        >
-                          <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                          Add to Tasks
-                        </button>
+                        <div className="mt-2.5 flex flex-wrap items-center gap-3">
+                          <button
+                            type="button"
+                            onClick={() => onQuickAddTask(act.label, selectedId === 'learning' ? 'study' : 'work')}
+                            className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 hover:text-blue-500 dark:text-blue-400"
+                          >
+                            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                            Add to Tasks
+                          </button>
+                          {selectedId === 'learning' && onAddLearningModule && (
+                            <button
+                              type="button"
+                              onClick={() => onAddLearningModule(act.label, 45)}
+                              className="inline-flex items-center gap-1 text-xs font-medium text-violet-600 hover:text-violet-500 dark:text-violet-400"
+                            >
+                              <GraduationCap className="h-3.5 w-3.5" aria-hidden="true" />
+                              Add to Study Track
+                            </button>
+                          )}
+                        </div>
                       </div>
                     ))}
                   </div>
