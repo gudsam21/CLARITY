@@ -19,7 +19,11 @@ import {
   runSpecializedAgent,
 } from './src/server/clarityAgents';
 import { createRateLimiter } from './src/server/rateLimit';
-import { validateClarityStatePayload, validateScheduleProposalPayload } from './src/server/validation';
+import {
+  validateClarityStatePayload,
+  validateMemoryPayload,
+  validateScheduleProposalPayload,
+} from './src/server/validation';
 import { buildProposedSchedule, detectConflicts } from './src/utils/scheduling';
 import { calculateTaskXp } from './src/utils/progression';
 
@@ -72,6 +76,85 @@ async function startServer() {
     const state = loadClarityState();
     res.setHeader('Content-Disposition', 'attachment; filename="clarity-personal-data.json"');
     res.json(state);
+  });
+
+  app.post('/api/memories', async (req, res) => {
+    const validated = validateMemoryPayload(req.body, true);
+    if (!validated.valid) {
+      res.status(400).json({ error: validated.error });
+      return;
+    }
+    const saved = await withStateLock(async () => {
+      let state = loadClarityState();
+      const created = {
+        id: `mem_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+        category: validated.data.category ?? 'Preference',
+        key: validated.data.key!,
+        value: validated.data.value!,
+        approvedAt: new Date().toISOString(),
+        source: validated.data.source ?? 'User Settings',
+      };
+      state = { ...state, memories: [created, ...state.memories] };
+      state = appendAudit(state, 'User Privacy Control', 'Saved memory', `${created.key}: ${created.value}`);
+      return saveClarityState(state);
+    });
+    res.status(201).json({ state: saved });
+  });
+
+  app.patch('/api/memories/:id', async (req, res) => {
+    const { id } = req.params;
+    const validated = validateMemoryPayload(req.body, false);
+    if (!validated.valid) {
+      res.status(400).json({ error: validated.error });
+      return;
+    }
+    const outcome = await withStateLock(async () => {
+      let state = loadClarityState();
+      const target = state.memories.find((m) => m.id === id);
+      if (!target) {
+        return { found: false as const };
+      }
+      const updated = {
+        ...target,
+        ...(validated.data.key !== undefined ? { key: validated.data.key } : {}),
+        ...(validated.data.value !== undefined ? { value: validated.data.value } : {}),
+        ...(validated.data.category !== undefined ? { category: validated.data.category } : {}),
+        approvedAt: new Date().toISOString(),
+      };
+      state = {
+        ...state,
+        memories: state.memories.map((m) => (m.id === id ? updated : m)),
+      };
+      state = appendAudit(state, 'User Privacy Control', 'Updated memory', `${updated.key}: ${updated.value}`);
+      return { found: true as const, saved: saveClarityState(state) };
+    });
+    if (!outcome.found) {
+      res.status(404).json({ error: 'Memory record not found.' });
+      return;
+    }
+    res.json({ state: outcome.saved });
+  });
+
+  app.delete('/api/memories/:id', async (req, res) => {
+    const { id } = req.params;
+    const outcome = await withStateLock(async () => {
+      let state = loadClarityState();
+      const target = state.memories.find((m) => m.id === id);
+      if (!target) {
+        return { found: false as const };
+      }
+      state = {
+        ...state,
+        memories: state.memories.filter((m) => m.id !== id),
+      };
+      state = appendAudit(state, 'User Privacy Control', 'Deleted memory', target.key);
+      return { found: true as const, saved: saveClarityState(state) };
+    });
+    if (!outcome.found) {
+      res.status(404).json({ error: 'Memory record not found.' });
+      return;
+    }
+    res.json({ state: outcome.saved });
   });
 
   app.post('/api/assistant/chat', aiRateLimiter, async (req, res) => {

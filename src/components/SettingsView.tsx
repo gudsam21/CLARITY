@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Download, Plus, RotateCcw, Shield, Trash2 } from 'lucide-react';
+import { Check, Download, Pencil, Plus, RotateCcw, Shield, Trash2, X } from 'lucide-react';
 import type {
   AccessibilitySettings,
   ClarityAppState,
@@ -15,8 +15,12 @@ interface SettingsViewProps {
   state: ClarityAppState;
   onUpdateProfile: (profile: UserProfile) => void;
   onUpdateSettings: (settings: AccessibilitySettings) => void;
-  onAddMemory: (mem: Omit<MemoryItem, 'id' | 'approvedAt'>) => void;
-  onDeleteMemory: (id: string) => void;
+  onAddMemory: (mem: Omit<MemoryItem, 'id' | 'approvedAt'>) => void | Promise<void>;
+  onUpdateMemory: (
+    id: string,
+    updates: Partial<Pick<MemoryItem, 'key' | 'value' | 'category'>>
+  ) => void | Promise<void>;
+  onDeleteMemory: (id: string) => void | Promise<void>;
   onResetDemo: () => Promise<void>;
 }
 
@@ -25,13 +29,35 @@ export function SettingsView({
   onUpdateProfile,
   onUpdateSettings,
   onAddMemory,
+  onUpdateMemory,
   onDeleteMemory,
   onResetDemo,
 }: SettingsViewProps) {
   const [memKey, setMemKey] = useState('');
   const [memValue, setMemValue] = useState('');
   const [memCategory, setMemCategory] = useState<MemoryItem['category']>('Preference');
+  const [editingMemId, setEditingMemId] = useState<string | null>(null);
+  const [editKey, setEditKey] = useState('');
+  const [editValue, setEditValue] = useState('');
+  const [editCategory, setEditCategory] = useState<MemoryItem['category']>('Preference');
   const [resetConfirm, setResetConfirm] = useState(false);
+
+  const startEditMemory = (m: MemoryItem) => {
+    setEditingMemId(m.id);
+    setEditKey(m.key);
+    setEditValue(m.value);
+    setEditCategory(m.category);
+  };
+
+  const handleSaveEditMemory = async (id: string) => {
+    if (!editKey.trim() || !editValue.trim()) return;
+    await onUpdateMemory(id, {
+      key: editKey.trim(),
+      value: editValue.trim(),
+      category: editCategory,
+    });
+    setEditingMemId(null);
+  };
 
   const handleAddMemory = (e: React.FormEvent) => {
     e.preventDefault();
@@ -283,21 +309,83 @@ export function SettingsView({
 
         <ul className="mt-4 divide-y divide-slate-200 dark:divide-white/10">
           {state.memories.map((m) => (
-            <li key={m.id} className="flex items-center justify-between gap-4 py-3">
-              <div>
-                <div className="text-xs font-semibold text-slate-900 dark:text-white">
-                  {m.key} · <span className="font-normal text-slate-500">{m.category}</span>
+            <li key={m.id} className="py-3">
+              {editingMemId === m.id ? (
+                <div className="grid gap-2 sm:grid-cols-12 items-center">
+                  <select
+                    value={editCategory}
+                    onChange={(e) => setEditCategory(e.target.value as MemoryItem['category'])}
+                    aria-label="Edit memory category"
+                    className="sm:col-span-3 rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-900 dark:border-white/15 dark:bg-[#0D111A] dark:text-white"
+                  >
+                    <option value="Preference">Preference</option>
+                    <option value="Working Hours">Working Hours</option>
+                    <option value="Routine">Routine</option>
+                    <option value="Goal">Goal</option>
+                    <option value="Project">Project</option>
+                    <option value="Communication">Communication</option>
+                  </select>
+                  <input
+                    type="text"
+                    value={editKey}
+                    onChange={(e) => setEditKey(e.target.value)}
+                    aria-label="Edit memory key"
+                    className="sm:col-span-3 rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-900 dark:border-white/15 dark:bg-white/[0.04] dark:text-white"
+                  />
+                  <input
+                    type="text"
+                    value={editValue}
+                    onChange={(e) => setEditValue(e.target.value)}
+                    aria-label="Edit memory value"
+                    className="sm:col-span-4 rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-900 dark:border-white/15 dark:bg-white/[0.04] dark:text-white"
+                  />
+                  <div className="sm:col-span-2 flex justify-end gap-1">
+                    <button
+                      type="button"
+                      onClick={() => handleSaveEditMemory(m.id)}
+                      aria-label={`Save memory "${m.key}"`}
+                      className="rounded p-1.5 text-emerald-600 hover:bg-emerald-500/10 dark:text-emerald-400"
+                    >
+                      <Check className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEditingMemId(null)}
+                      aria-label="Cancel memory edit"
+                      className="rounded p-1.5 text-slate-400 hover:bg-slate-200 dark:hover:bg-white/10"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 </div>
-                <div className="mt-0.5 text-xs text-slate-600 dark:text-slate-400">{m.value}</div>
-              </div>
-              <button
-                type="button"
-                onClick={() => onDeleteMemory(m.id)}
-                aria-label={`Delete memory "${m.key}"`}
-                className="rounded p-1.5 text-slate-400 hover:bg-red-500/10 hover:text-red-500"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-              </button>
+              ) : (
+                <div className="flex items-center justify-between gap-4">
+                  <div>
+                    <div className="text-xs font-semibold text-slate-900 dark:text-white">
+                      {m.key} · <span className="font-normal text-slate-500">{m.category}</span>
+                    </div>
+                    <div className="mt-0.5 text-xs text-slate-600 dark:text-slate-400">{m.value}</div>
+                  </div>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => startEditMemory(m)}
+                      aria-label={`Edit memory "${m.key}"`}
+                      className="rounded p-1.5 text-slate-400 hover:bg-blue-500/10 hover:text-blue-500"
+                    >
+                      <Pencil className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onDeleteMemory(m.id)}
+                      aria-label={`Delete memory "${m.key}"`}
+                      className="rounded p-1.5 text-slate-400 hover:bg-red-500/10 hover:text-red-500"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              )}
             </li>
           ))}
         </ul>

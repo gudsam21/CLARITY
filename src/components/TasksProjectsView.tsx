@@ -1,18 +1,27 @@
 import { useState } from 'react';
-import { CheckCircle2, Circle, FolderKanban, Plus, Search, Trash2, Sparkles } from 'lucide-react';
+import { CalendarPlus, CheckCircle2, Circle, Clock3, FolderKanban, Plus, Search, Trash2, Sparkles } from 'lucide-react';
 import type { CalendarCategory, ClarityAppState, Priority, ProjectItem, TaskItem } from '../types/clarity';
 
 interface TasksViewProps {
   state: ClarityAppState;
   onAddTask: (task: Omit<TaskItem, 'id' | 'createdAt' | 'status'>) => void;
   onToggleTask: (taskId: string) => void;
+  onUpdateTaskStatus: (taskId: string, status: TaskItem['status']) => void;
+  onScheduleTask: (task: TaskItem) => void;
   onDeleteTask: (taskId: string) => void;
 }
 
-export function TasksView({ state, onAddTask, onToggleTask, onDeleteTask }: TasksViewProps) {
+export function TasksView({
+  state,
+  onAddTask,
+  onToggleTask,
+  onUpdateTaskStatus,
+  onScheduleTask,
+  onDeleteTask,
+}: TasksViewProps) {
   const today = new Date().toISOString().slice(0, 10);
   const [search, setSearch] = useState('');
-  const [statusFilter, setStatusFilter] = useState<'all' | 'open' | 'done'>('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'open' | 'in_progress' | 'done'>('all');
   const [priorityFilter, setPriorityFilter] = useState<'all' | Priority>('all');
 
   const [title, setTitle] = useState('');
@@ -25,6 +34,7 @@ export function TasksView({ state, onAddTask, onToggleTask, onDeleteTask }: Task
 
   const filtered = state.tasks.filter((t) => {
     if (statusFilter === 'open' && t.status === 'done') return false;
+    if (statusFilter === 'in_progress' && t.status !== 'in_progress') return false;
     if (statusFilter === 'done' && t.status !== 'done') return false;
     if (priorityFilter !== 'all' && t.priority !== priorityFilter) return false;
     if (search.trim() && !t.title.toLowerCase().includes(search.toLowerCase())) return false;
@@ -153,18 +163,23 @@ export function TasksView({ state, onAddTask, onToggleTask, onDeleteTask }: Task
 
           <div className="flex flex-wrap items-center gap-2">
             <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-white/5">
-              {(['all', 'open', 'done'] as const).map((s) => (
+              {([
+                { id: 'all', label: 'All' },
+                { id: 'open', label: 'Open' },
+                { id: 'in_progress', label: 'In Progress' },
+                { id: 'done', label: 'Done' },
+              ] as const).map((s) => (
                 <button
-                  key={s}
+                  key={s.id}
                   type="button"
-                  onClick={() => setStatusFilter(s)}
-                  className={`rounded-md px-2.5 py-1 text-xs font-medium capitalize ${
-                    statusFilter === s
+                  onClick={() => setStatusFilter(s.id)}
+                  className={`rounded-md px-2.5 py-1 text-xs font-medium ${
+                    statusFilter === s.id
                       ? 'bg-blue-600 text-white'
                       : 'text-slate-600 hover:text-slate-900 dark:text-slate-300'
                   }`}
                 >
-                  {s}
+                  {s.label}
                 </button>
               ))}
             </div>
@@ -203,6 +218,8 @@ export function TasksView({ state, onAddTask, onToggleTask, onDeleteTask }: Task
                     >
                       {task.status === 'done' ? (
                         <CheckCircle2 className="h-5 w-5 text-emerald-500" />
+                      ) : task.status === 'in_progress' ? (
+                        <Clock3 className="h-5 w-5 text-blue-500" />
                       ) : (
                         <Circle className="h-5 w-5" />
                       )}
@@ -226,14 +243,39 @@ export function TasksView({ state, onAddTask, onToggleTask, onDeleteTask }: Task
                     </div>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={() => onDeleteTask(task.id)}
-                    aria-label={`Delete task "${task.title}"`}
-                    className="shrink-0 rounded-lg p-1.5 text-slate-400 hover:bg-red-500/10 hover:text-red-500"
-                  >
-                    <Trash2 className="h-4 w-4" />
-                  </button>
+                  <div className="flex shrink-0 items-center gap-2">
+                    <select
+                      value={task.status}
+                      onChange={(e) => onUpdateTaskStatus(task.id, e.target.value as TaskItem['status'])}
+                      aria-label={`Status for "${task.title}"`}
+                      className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-xs text-slate-700 dark:border-white/10 dark:bg-[#0D111A] dark:text-slate-200"
+                    >
+                      <option value="todo">To Do</option>
+                      <option value="in_progress">In Progress</option>
+                      <option value="done">Done</option>
+                    </select>
+
+                    {task.status !== 'done' && (
+                      <button
+                        type="button"
+                        onClick={() => onScheduleTask(task)}
+                        title="Find earliest open calendar slot and schedule"
+                        aria-label={`Schedule task "${task.title}"`}
+                        className="rounded-lg p-1.5 text-slate-500 hover:bg-blue-500/10 hover:text-blue-600 dark:text-slate-400 dark:hover:text-blue-400"
+                      >
+                        <CalendarPlus className="h-4 w-4" />
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => onDeleteTask(task.id)}
+                      aria-label={`Delete task "${task.title}"`}
+                      className="rounded-lg p-1.5 text-slate-400 hover:bg-red-500/10 hover:text-red-500"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  </div>
                 </li>
               );
             })}

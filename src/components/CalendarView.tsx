@@ -17,7 +17,7 @@ import type {
   Priority,
   ScheduleProposal,
 } from '../types/clarity';
-import { addDaysISO, timeToMinutes } from '../utils/scheduling';
+import { addDaysISO, detectConflicts, expandEventsForRange, timeToMinutes } from '../utils/scheduling';
 
 interface CalendarViewProps {
   state: ClarityAppState;
@@ -112,6 +112,14 @@ export function CalendarView({
       setFormError('End time must be after start time.');
       return;
     }
+    const conflicts = detectConflicts(
+      [{ title: newTitle.trim(), date: newDate, startTime: newStart, endTime: newEnd }],
+      state.events
+    );
+    if (conflicts.length > 0) {
+      setFormError(conflicts[0]);
+      return;
+    }
     onAddEvent({
       title: newTitle.trim(),
       date: newDate,
@@ -134,9 +142,9 @@ export function CalendarView({
 
   // Compute week days centered around selectedDate
   const weekDays = Array.from({ length: 7 }, (_, i) => addDaysISO(selectedDate, i - 1));
-  const dayEvents = state.events
-    .filter((e) => e.date === selectedDate)
-    .sort((a, b) => a.startTime.localeCompare(b.startTime));
+  const dayEvents = expandEventsForRange(state.events, selectedDate, selectedDate).sort((a, b) =>
+    a.startTime.localeCompare(b.startTime)
+  );
 
   // Month grid helpers
   const [yearNum, monthNum] = selectedDate.split('-').map(Number);
@@ -144,6 +152,10 @@ export function CalendarView({
   const daysInMonth = new Date(Date.UTC(yearNum, monthNum, 0)).getUTCDate();
   const startWeekday = firstDayOfMonth.getUTCDay();
   const monthPrefix = `${yearNum}-${String(monthNum).padStart(2, '0')}`;
+  const weekEvents = expandEventsForRange(state.events, weekDays[0], weekDays[6]);
+  const monthStartIso = `${monthPrefix}-01`;
+  const monthEndIso = `${monthPrefix}-${String(daysInMonth).padStart(2, '0')}`;
+  const monthExpandedEvents = expandEventsForRange(state.events, monthStartIso, monthEndIso);
 
   return (
     <div className="space-y-6">
@@ -405,7 +417,14 @@ export function CalendarView({
                   className={`flex flex-wrap items-center justify-between gap-3 rounded-lg border p-3.5 ${CATEGORY_STYLE[ev.category]}`}
                 >
                   <div>
-                    <div className="text-sm font-semibold">{ev.title}</div>
+                    <div className="text-sm font-semibold">
+                      {ev.title}
+                      {ev.recurring && ev.recurring !== 'none' && (
+                        <span className="ml-2 rounded px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide bg-black/5 dark:bg-white/10">
+                          {ev.recurring}
+                        </span>
+                      )}
+                    </div>
                     <div className="mt-0.5 text-xs opacity-80">
                       <span className="capitalize">{ev.category}</span> · Priority: {ev.priority}
                       {ev.notes ? ` · ${ev.notes}` : ''}
@@ -417,7 +436,7 @@ export function CalendarView({
                     </span>
                     <button
                       type="button"
-                      onClick={() => onDeleteEvent(ev.id)}
+                      onClick={() => onDeleteEvent(ev.sourceEventId)}
                       aria-label={`Delete event "${ev.title}"`}
                       className="rounded p-1 hover:bg-black/10 dark:hover:bg-white/10"
                     >
@@ -438,7 +457,7 @@ export function CalendarView({
             </p>
             <div className="grid gap-3 md:grid-cols-7">
               {weekDays.map((dayIso) => {
-                const items = state.events
+                const items = weekEvents
                   .filter((e) => e.date === dayIso)
                   .sort((a, b) => a.startTime.localeCompare(b.startTime));
                 const isToday = dayIso === today;
@@ -479,17 +498,18 @@ export function CalendarView({
                         <div
                           key={ev.id}
                           draggable
-                          onDragStart={() => setDraggedEventId(ev.id)}
+                          onDragStart={() => setDraggedEventId(ev.sourceEventId)}
                           className={`cursor-grab rounded-lg border p-2 text-xs ${CATEGORY_STYLE[ev.category]}`}
                         >
                           <div className="font-mono text-[10px] tabular-nums opacity-85">
                             {ev.startTime}–{ev.endTime}
+                            {ev.recurring && ev.recurring !== 'none' ? ` · ${ev.recurring}` : ''}
                           </div>
                           <div className="mt-0.5 font-medium leading-snug">{ev.title}</div>
                           <div className="mt-1 flex justify-end">
                             <button
                               type="button"
-                              onClick={() => onDeleteEvent(ev.id)}
+                              onClick={() => onDeleteEvent(ev.sourceEventId)}
                               aria-label={`Delete event "${ev.title}"`}
                               className="opacity-70 hover:opacity-100"
                             >
@@ -521,7 +541,7 @@ export function CalendarView({
               {Array.from({ length: daysInMonth }, (_, idx) => {
                 const dayNum = idx + 1;
                 const iso = `${monthPrefix}-${String(dayNum).padStart(2, '0')}`;
-                const count = state.events.filter((e) => e.date === iso).length;
+                const count = monthExpandedEvents.filter((e) => e.date === iso).length;
                 return (
                   <button
                     key={iso}
@@ -556,7 +576,12 @@ export function CalendarView({
           <div className="mt-5 grid gap-3 sm:grid-cols-3 lg:grid-cols-4">
             {Array.from({ length: 12 }, (_, mIdx) => {
               const mStr = `${yearNum}-${String(mIdx + 1).padStart(2, '0')}`;
-              const monthEvents = state.events.filter((e) => e.date.startsWith(mStr));
+              const mDays = new Date(Date.UTC(yearNum, mIdx + 1, 0)).getUTCDate();
+              const monthEvents = expandEventsForRange(
+                state.events,
+                `${mStr}-01`,
+                `${mStr}-${String(mDays).padStart(2, '0')}`
+              );
               const monthName = new Date(Date.UTC(yearNum, mIdx, 1)).toLocaleDateString(undefined, {
                 month: 'long',
                 timeZone: 'UTC',

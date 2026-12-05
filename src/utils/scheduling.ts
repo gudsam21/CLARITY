@@ -144,6 +144,63 @@ export interface TimeSlot {
   endMinutes: number;
 }
 
+export interface ExpandedCalendarEvent extends CalendarEvent {
+  sourceEventId: string;
+  isRecurringInstance: boolean;
+}
+
+function daysBetweenISO(startIso: string, endIso: string): number {
+  const [sy, sm, sd] = startIso.split('-').map(Number);
+  const [ey, em, ed] = endIso.split('-').map(Number);
+  const sUtc = Date.UTC(sy, (sm || 1) - 1, sd || 1);
+  const eUtc = Date.UTC(ey, (em || 1) - 1, ed || 1);
+  return Math.round((eUtc - sUtc) / 86_400_000);
+}
+
+/**
+ * Expands daily and weekly recurring events across [rangeStartIso, rangeEndIso] inclusive.
+ */
+export function expandEventsForRange(
+  events: CalendarEvent[],
+  rangeStartIso: string,
+  rangeEndIso: string
+): ExpandedCalendarEvent[] {
+  const totalDays = daysBetweenISO(rangeStartIso, rangeEndIso);
+  if (totalDays < 0) return [];
+
+  const expanded: ExpandedCalendarEvent[] = [];
+  for (let offset = 0; offset <= totalDays; offset++) {
+    const dayIso = addDaysISO(rangeStartIso, offset);
+    for (const ev of events) {
+      if (ev.date === dayIso) {
+        expanded.push({ ...ev, sourceEventId: ev.id, isRecurringInstance: false });
+        continue;
+      }
+      if (ev.recurring === 'daily' && dayIso > ev.date) {
+        expanded.push({
+          ...ev,
+          id: `${ev.id}::${dayIso}`,
+          date: dayIso,
+          sourceEventId: ev.id,
+          isRecurringInstance: true,
+        });
+      } else if (ev.recurring === 'weekly' && dayIso > ev.date) {
+        const diff = daysBetweenISO(ev.date, dayIso);
+        if (diff > 0 && diff % 7 === 0) {
+          expanded.push({
+            ...ev,
+            id: `${ev.id}::${dayIso}`,
+            date: dayIso,
+            sourceEventId: ev.id,
+            isRecurringInstance: true,
+          });
+        }
+      }
+    }
+  }
+  return expanded;
+}
+
 export function findAvailableSlots(
   date: string,
   existingEvents: CalendarEvent[],
@@ -152,9 +209,9 @@ export function findAvailableSlots(
 ): TimeSlot[] {
   const dayStart = workStartHour * 60;
   const dayEnd = workEndHour * 60;
+  const dayEvents = expandEventsForRange(existingEvents, date, date);
 
-  const busy = existingEvents
-    .filter((e) => e.date === date)
+  const busy = dayEvents
     .map((e) => ({
       start: Math.max(dayStart, timeToMinutes(e.startTime)),
       end: Math.min(dayEnd, timeToMinutes(e.endTime)),
@@ -181,16 +238,20 @@ export function findAvailableSlots(
 
 export function detectConflicts(
   proposed: Array<{ date: string; startTime: string; endTime: string; title: string }>,
-  existingEvents: CalendarEvent[]
+  existingEvents: CalendarEvent[],
+  ignoreEventId?: string
 ): string[] {
   const conflicts: string[] = [];
+  const candidates = ignoreEventId
+    ? existingEvents.filter((e) => e.id !== ignoreEventId)
+    : existingEvents;
 
   for (const item of proposed) {
     const pStart = timeToMinutes(item.startTime);
     const pEnd = timeToMinutes(item.endTime);
+    const dayExisting = expandEventsForRange(candidates, item.date, item.date);
 
-    for (const ev of existingEvents) {
-      if (ev.date !== item.date) continue;
+    for (const ev of dayExisting) {
       const eStart = timeToMinutes(ev.startTime);
       const eEnd = timeToMinutes(ev.endTime);
       if (pStart < eEnd && pEnd > eStart) {

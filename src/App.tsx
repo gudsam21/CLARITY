@@ -28,7 +28,8 @@ import type {
   TaskItem,
 } from './types/clarity';
 import { createInitialSeedState } from './data/seedData';
-import { calculateTaskXp } from './utils/progression';
+import { calculateTaskXp, syncProjectProgress } from './utils/progression';
+import { detectConflicts, findAvailableSlots, minutesToTime } from './utils/scheduling';
 import { UI_COPY } from './utils/i18n';
 import { LandingGate } from './components/LandingGate';
 import { CommandCenterView } from './components/CommandCenterView';
@@ -123,7 +124,11 @@ export default function App() {
 
   const persistState = useCallback(
     (updater: (prev: ClarityAppState) => ClarityAppState) => {
-      const next = updater(stateRef.current);
+      const rawNext = updater(stateRef.current);
+      const next: ClarityAppState = {
+        ...rawNext,
+        projects: syncProjectProgress(rawNext.projects, rawNext.tasks),
+      };
       stateRef.current = next;
       setState(next);
 
@@ -229,6 +234,11 @@ export default function App() {
   };
 
   const handleAddEvent = (event: Omit<CalendarEvent, 'id'>) => {
+    const conflicts = detectConflicts([event], stateRef.current.events);
+    if (conflicts.length > 0) {
+      notifyToast(conflicts[0]);
+      return;
+    }
     persistState((prev) => ({
       ...prev,
       events: [...prev.events, { ...event, id: `ev_${Date.now()}` }],
@@ -237,6 +247,17 @@ export default function App() {
   };
 
   const handleMoveEvent = (eventId: string, newDate: string) => {
+    const target = stateRef.current.events.find((e) => e.id === eventId);
+    if (!target || target.date === newDate) return;
+    const conflicts = detectConflicts(
+      [{ date: newDate, startTime: target.startTime, endTime: target.endTime, title: target.title }],
+      stateRef.current.events,
+      eventId
+    );
+    if (conflicts.length > 0) {
+      notifyToast(conflicts[0]);
+      return;
+    }
     persistState((prev) => ({
       ...prev,
       events: prev.events.map((e) => (e.id === eventId ? { ...e, date: newDate } : e)),
@@ -269,12 +290,12 @@ export default function App() {
     notifyToast(`Task added: ${task.title}`);
   };
 
-  const handleToggleTask = (taskId: string) => {
+  const handleUpdateTaskStatus = (taskId: string, nextStatus: TaskItem['status']) => {
     const today = new Date().toISOString().slice(0, 10);
     persistState((prev) => {
       const target = prev.tasks.find((t) => t.id === taskId);
-      if (!target) return prev;
-      const completing = target.status !== 'done';
+      if (!target || target.status === nextStatus) return prev;
+      const completing = target.status !== 'done' && nextStatus === 'done';
       const xpGain =
         completing && prev.settings.gamificationEnabled
           ? calculateTaskXp(target.priority, target.estimatedMinutes)
@@ -285,8 +306,8 @@ export default function App() {
           t.id === taskId
             ? {
                 ...t,
-                status: completing ? 'done' : 'todo',
-                completedAt: completing ? new Date().toISOString() : undefined,
+                status: nextStatus,
+                completedAt: nextStatus === 'done' ? new Date().toISOString() : undefined,
               }
             : t
         ),
@@ -300,6 +321,52 @@ export default function App() {
         },
       };
     });
+  };
+
+  const handleToggleTask = (taskId: string) => {
+    const target = stateRef.current.tasks.find((t) => t.id === taskId);
+    if (!target) return;
+    handleUpdateTaskStatus(taskId, target.status === 'done' ? 'todo' : 'done');
+  };
+
+  const handleScheduleTask = (task: TaskItem) => {
+    const today = new Date().toISOString().slice(0, 10);
+    const targetDate = task.dueDate && task.dueDate >= today ? task.dueDate : today;
+    const startHour = Number(stateRef.current.profile.preferredWorkingHours.start.split(':')[0] || 8);
+    const endHour = Number(stateRef.current.profile.preferredWorkingHours.end.split(':')[0] || 20);
+    const slots = findAvailableSlots(
+      targetDate,
+      stateRef.current.events,
+      startHour,
+      Math.max(startHour + 4, endHour)
+    );
+    const duration = Math.max(15, Math.min(240, task.estimatedMinutes || 45));
+    const slot = slots.find((s) => s.endMinutes - s.startMinutes >= duration);
+    if (!slot) {
+      notifyToast(`No open ${duration}m window found on ${targetDate} within working hours.`);
+      return;
+    }
+    const startTime = minutesToTime(slot.startMinutes);
+    const endTime = minutesToTime(slot.startMinutes + duration);
+    persistState((prev) => ({
+      ...prev,
+      events: [
+        ...prev.events,
+        {
+          id: `ev_${Date.now()}`,
+          title: task.title,
+          date: targetDate,
+          startTime,
+          endTime,
+          category: task.category,
+          priority: task.priority,
+          recurring: 'none',
+          notes: task.description || 'Scheduled from Tasks',
+          source: 'clarity_scheduler',
+        },
+      ],
+    }));
+    notifyToast(`Scheduled "${task.title}" on ${targetDate} (${startTime}–${endTime}).`);
   };
 
   const handleDeleteTask = (taskId: string) => {
@@ -816,6 +883,8 @@ export default function App() {
               state={state}
               onAddTask={handleAddTask}
               onToggleTask={handleToggleTask}
+              onUpdateTaskStatus={handleUpdateTaskStatus}
+              onScheduleTask={handleScheduleTask}
               onDeleteTask={handleDeleteTask}
             />
           )}
@@ -865,25 +934,58 @@ export default function App() {
               state={state}
               onUpdateProfile={(profile) => persistState((prev) => ({ ...prev, profile }))}
               onUpdateSettings={(settings) => persistState((prev) => ({ ...prev, settings }))}
-              onAddMemory={(mem: Omit<MemoryItem, 'id' | 'approvedAt'>) =>
-                persistState((prev) => ({
-                  ...prev,
-                  memories: [
-                    {
-                      ...mem,
-                      id: `mem_${Date.now()}`,
-                      approvedAt: new Date().toISOString(),
-                    },
-                    ...prev.memories,
-                  ],
-                }))
-              }
-              onDeleteMemory={(id) =>
-                persistState((prev) => ({
-                  ...prev,
-                  memories: prev.memories.filter((m) => m.id !== id),
-                }))
-              }
+              onAddMemory={async (mem: Omit<MemoryItem, 'id' | 'approvedAt'>) => {
+                const res = await fetch('/api/memories', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify(mem),
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) {
+                  notifyToast((data as { error?: string }).error || 'Could not save memory.');
+                  return;
+                }
+                if (data.state) {
+                  stateRef.current = data.state;
+                  setState(data.state);
+                  notifyToast(`Saved memory "${mem.key}".`);
+                }
+              }}
+              onUpdateMemory={async (
+                id: string,
+                updates: Partial<Pick<MemoryItem, 'key' | 'value' | 'category'>>
+              ) => {
+                const res = await fetch(`/api/memories/${encodeURIComponent(id)}`, {
+                  method: 'PATCH',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify(updates),
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) {
+                  notifyToast((data as { error?: string }).error || 'Could not update memory.');
+                  return;
+                }
+                if (data.state) {
+                  stateRef.current = data.state;
+                  setState(data.state);
+                  notifyToast('Memory updated.');
+                }
+              }}
+              onDeleteMemory={async (id: string) => {
+                const res = await fetch(`/api/memories/${encodeURIComponent(id)}`, {
+                  method: 'DELETE',
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) {
+                  notifyToast((data as { error?: string }).error || 'Could not delete memory.');
+                  return;
+                }
+                if (data.state) {
+                  stateRef.current = data.state;
+                  setState(data.state);
+                  notifyToast('Memory deleted.');
+                }
+              }}
               onResetDemo={handleResetDemo}
             />
           )}

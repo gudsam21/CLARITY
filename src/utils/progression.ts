@@ -1,4 +1,4 @@
-import type { ClarityAppState, Priority } from '../types/clarity';
+import type { ClarityAppState, Priority, ProjectItem, TaskItem } from '../types/clarity';
 
 export interface LevelDefinition {
   level: number;
@@ -146,4 +146,17 @@ export function evaluateUnlockedBadges(state: Pick<ClarityAppState, 'tasks' | 'd
   if (new Set(state.gamification.completedDates).size >= 5) unlocked.add('steady_momentum');
 
   return Array.from(unlocked);
+}
+
+/**
+ * Recomputes project progress from linked tasks while preserving manual progress on projects without tasks.
+ */
+export function syncProjectProgress(projects: ProjectItem[], tasks: TaskItem[]): ProjectItem[] {
+  return projects.map((proj) => {
+    const linked = tasks.filter((t) => t.projectId === proj.id);
+    if (linked.length === 0) return proj;
+    const done = linked.filter((t) => t.status === 'done').length;
+    const progress = Math.round((done / linked.length) * 100);
+    return progress === proj.progress ? proj : { ...proj, progress };
+  });
 }

@@ -2,7 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import type { ClarityAppState } from '../types/clarity';
 import { createInitialSeedState } from '../data/seedData';
-import { evaluateUnlockedBadges } from '../utils/progression';
+import { evaluateUnlockedBadges, syncProjectProgress } from '../utils/progression';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const DB_FILE = path.join(DATA_DIR, 'clarity-db.json');
@@ -58,11 +58,13 @@ export function loadClarityState(): ClarityAppState {
 
 export function saveClarityState(state: ClarityAppState): ClarityAppState {
   ensureDataDir();
+  const projects = syncProjectProgress(state.projects, state.tasks);
+  const synced: ClarityAppState = { ...state, projects };
   const next: ClarityAppState = {
-    ...state,
+    ...synced,
     gamification: {
-      ...state.gamification,
-      unlockedBadgeIds: evaluateUnlockedBadges(state),
+      ...synced.gamification,
+      unlockedBadgeIds: evaluateUnlockedBadges(synced),
     },
   };
   const tempFile = `${DB_FILE}.${process.pid}.${Date.now()}.tmp`;

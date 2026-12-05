@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import type { Request, Response } from 'express';
 import { createInitialSeedState } from '../data/seedData';
 import { createRateLimiter } from './rateLimit';
-import { validateClarityStatePayload, validateScheduleProposalPayload } from './validation';
+import { validateClarityStatePayload, validateMemoryPayload, validateScheduleProposalPayload } from './validation';
 
 test('validateClarityStatePayload accepts valid CLARITY state and rejects malformed payloads', () => {
   const validState = createInitialSeedState('2026-12-05');
@@ -88,4 +88,18 @@ test('createRateLimiter blocks requests exceeding maxRequests within window', ()
   assert.equal(statusCode, 429);
   assert.ok(headers['Retry-After']);
   assert.ok((jsonBody as { error?: string }).error);
+});
+
+test('validateMemoryPayload validates creation and partial updates', () => {
+  const okCreate = validateMemoryPayload({ key: 'Sprint', value: '25m focus', category: 'Routine' }, true);
+  assert.equal(okCreate.valid, true);
+
+  const emptyCreate = validateMemoryPayload({ key: '  ', value: 'test' }, true);
+  assert.equal(emptyCreate.valid, false);
+
+  const okPatch = validateMemoryPayload({ value: 'Updated value' }, false);
+  assert.equal(okPatch.valid, true);
+
+  const emptyPatch = validateMemoryPayload({}, false);
+  assert.equal(emptyPatch.valid, false);
 });
