@@ -96,3 +96,22 @@ export const UI_COPY: Record<
     energyWorkload: 'Énergie & Charge',
   },
 };
+
+/**
+ * Returns a localized morning, afternoon, or evening greeting for the given 24h hour.
+ */
+export function getTimeOfDayGreeting(language: LanguageCode, hour = new Date().getHours()): string {
+  if (language === 'es') {
+    if (hour < 12) return 'Buenos días';
+    if (hour < 18) return 'Buenas tardes';
+    return 'Buenas noches';
+  }
+  if (language === 'fr') {
+    if (hour < 12) return 'Bonjour';
+    if (hour < 18) return 'Bon après-midi';
+    return 'Bonsoir';
+  }
+  if (hour < 12) return 'Good morning';
+  if (hour < 18) return 'Good afternoon';
+  return 'Good evening';
+}

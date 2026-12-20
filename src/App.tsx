@@ -31,7 +31,7 @@ import type {
 } from './types/clarity';
 import { createInitialSeedState } from './data/seedData';
 import { calculateTaskXp, syncProjectProgress } from './utils/progression';
-import { advanceRevisionDate, computeFocusHoursForDate } from './utils/intelligence';
+import { advanceRevisionDate, computeFocusHoursForDate, isWithinQuietHours } from './utils/intelligence';
 import { detectConflicts, findAvailableSlots, minutesToTime } from './utils/scheduling';
 import { UI_COPY } from './utils/i18n';
 import { LandingGate } from './components/LandingGate';
@@ -847,6 +847,8 @@ export default function App() {
 
   const copy = UI_COPY[state.settings.language];
   const unreadCount = state.notifications.filter((n) => !n.read).length;
+  const quietActive = isWithinQuietHours(state.settings.quietHours);
+  const visibleBadgeCount = quietActive ? 0 : unreadCount;
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-[#090B10] dark:text-slate-100 clarity-grid-bg flex">
@@ -992,13 +994,13 @@ export default function App() {
             <button
               type="button"
               onClick={() => setNotifOpen((o) => !o)}
-              aria-label={`Notifications (${unreadCount} unread)`}
+              aria-label={`Notifications (${unreadCount} unread${quietActive ? ', quiet hours active' : ''})`}
               className="relative rounded-lg border border-slate-200 p-2 text-slate-600 hover:bg-slate-100 dark:border-white/10 dark:text-slate-300 dark:hover:bg-white/5"
             >
               <Bell className="h-4 w-4" />
-              {unreadCount > 0 && (
+              {visibleBadgeCount > 0 && (
                 <span className="absolute -right-1 -top-1 flex h-4 w-4 items-center justify-center rounded-full bg-blue-600 font-mono text-[10px] font-bold text-white">
-                  {unreadCount}
+                  {visibleBadgeCount}
                 </span>
               )}
             </button>
@@ -1016,9 +1018,16 @@ export default function App() {
             {notifOpen && (
               <div className="absolute right-0 top-12 z-40 w-80 rounded-xl border border-slate-200 bg-white p-4 shadow-xl dark:border-white/15 dark:bg-[#0D111A]">
                 <div className="flex items-center justify-between border-b border-slate-200 pb-2 dark:border-white/10">
-                  <span className="font-display text-sm font-semibold text-slate-900 dark:text-white">
-                    Notifications
-                  </span>
+                  <div className="flex items-center gap-2">
+                    <span className="font-display text-sm font-semibold text-slate-900 dark:text-white">
+                      Notifications
+                    </span>
+                    {quietActive && (
+                      <span className="rounded bg-slate-200 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:bg-white/10 dark:text-slate-300">
+                        Quiet Hours
+                      </span>
+                    )}
+                  </div>
                   <button
                     type="button"
                     onClick={() =>
