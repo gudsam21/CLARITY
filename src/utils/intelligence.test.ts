@@ -6,7 +6,9 @@ import {
   analyzeWorkloadAndEnergy,
   buildIntelligenceMapData,
   computeFocusHoursForDate,
+  isWithinQuietHours,
 } from './intelligence';
+import { getTimeOfDayGreeting } from './i18n';
 import type { CalendarEvent, EnergyStressLog, TaskItem } from '../types/clarity';
 
 test('analyzeWorkloadAndEnergy detects elevated load and recommends recovery when stress is high', () => {
@@ -88,4 +90,20 @@ test('buildIntelligenceMapData renders all entities within bounds and links cros
 
   const eduToLearning = map.edges.find((e) => e.from === 'goal:goal_2' && e.to === 'learning:learn_1');
   assert.equal(eduToLearning?.relation, 'advances');
+});
+
+test('isWithinQuietHours handles overnight and daytime windows accurately', () => {
+  const overnight = { enabled: true, start: '21:30', end: '07:00' };
+  assert.equal(isWithinQuietHours(overnight, 22 * 60), true);
+  assert.equal(isWithinQuietHours(overnight, 6 * 60 + 30), true);
+  assert.equal(isWithinQuietHours(overnight, 12 * 60), false);
+  assert.equal(isWithinQuietHours({ enabled: false, start: '21:30', end: '07:00' }, 22 * 60), false);
+});
+
+test('getTimeOfDayGreeting resolves localized greetings by hour', () => {
+  assert.equal(getTimeOfDayGreeting('en', 9), 'Good morning');
+  assert.equal(getTimeOfDayGreeting('en', 14), 'Good afternoon');
+  assert.equal(getTimeOfDayGreeting('en', 20), 'Good evening');
+  assert.equal(getTimeOfDayGreeting('es', 10), 'Buenos días');
+  assert.equal(getTimeOfDayGreeting('fr', 20), 'Bonsoir');
 });

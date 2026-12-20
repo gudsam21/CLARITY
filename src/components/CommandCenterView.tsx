@@ -13,7 +13,7 @@ import {
 import type { ClarityAppState, NavSection } from '../types/clarity';
 import { analyzeWorkloadAndEnergy } from '../utils/intelligence';
 import { getLevelInfo } from '../utils/progression';
-import { UI_COPY } from '../utils/i18n';
+import { getTimeOfDayGreeting, UI_COPY } from '../utils/i18n';
 import { ClarityCore3D } from './ClarityCore3D';
 
 interface CommandCenterViewProps {
@@ -55,6 +55,7 @@ export function CommandCenterView({
 
   const today = new Date().toISOString().slice(0, 10);
   const copy = UI_COPY[state.settings.language];
+  const greeting = getTimeOfDayGreeting(state.settings.language);
   const workload = analyzeWorkloadAndEnergy(state.events, state.tasks, state.energyLogs, today);
   const levelInfo = getLevelInfo(state.gamification.xp);
 
@@ -105,7 +106,7 @@ export function CommandCenterView({
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div>
             <h1 className="font-display text-2xl font-semibold tracking-tight text-slate-900 dark:text-white sm:text-3xl">
-              {copy.welcomePrefix}, {state.profile.name}
+              {greeting}, {state.profile.name}
             </h1>
             <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
               {today} · {state.profile.role} · {workload.statusLabel}

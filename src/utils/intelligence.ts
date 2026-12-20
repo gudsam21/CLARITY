@@ -318,3 +318,22 @@ export function advanceRevisionDate(fromIsoDate: string, completedCount: number)
   const stepDays = intervals[Math.min(intervals.length - 1, Math.max(0, completedCount - 1))];
   return addDaysISO(fromIsoDate, stepDays);
 }
+
+/**
+ * Checks whether currentMinutes (0..1439) falls inside a quiet-hours window (supports overnight wraps).
+ */
+export function isWithinQuietHours(
+  quietHours: { enabled: boolean; start: string; end: string },
+  currentMinutes?: number
+): boolean {
+  if (!quietHours.enabled) return false;
+  const now = new Date();
+  const mins = currentMinutes ?? now.getHours() * 60 + now.getMinutes();
+  const start = timeToMinutes(quietHours.start);
+  const end = timeToMinutes(quietHours.end);
+  if (start === end) return false;
+  if (start < end) {
+    return mins >= start && mins < end;
+  }
+  return mins >= start || mins < end;
+}
